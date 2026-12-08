@@ -32,7 +32,8 @@ const runtimeState = {
   unfollowUsers: [],
   filteredUsers: [],
   unfollowedSet: new Set(),
-  nextCursor: -1
+  nextCursor: -1,
+  graphqlQueries: {}
 };
 
 const ui = {
@@ -169,11 +170,16 @@ function extractOwnHandleFromDom() {
   const match = href.match(/^\/([A-Za-z0-9_]{1,15})(?:$|[/?#])/);
   if (match) return match[1].toLowerCase();
 
+  if (document.querySelector("[data-testid='editProfileButton']")) {
+    const pathHandle = extractHandleFromPath();
+    if (pathHandle) return pathHandle;
+  }
+
   const accountLinks = Array.from(document.querySelectorAll("a[href]"));
   for (const link of accountLinks) {
     const url = String(link.getAttribute("href") || "");
     const label = `${textOf(link)} ${String(link.getAttribute("aria-label") || "")}`.toLowerCase();
-    if (!label.includes("profile")) continue;
+    if (!label.includes("profile") && !label.includes("个人资料")) continue;
     const found = url.match(/^\/([A-Za-z0-9_]{1,15})(?:$|[/?#])/);
     if (found) return found[1].toLowerCase();
   }
@@ -195,6 +201,9 @@ async function requestAuthHeaders() {
   const response = await chrome.runtime.sendMessage({ requestingAuthHeaders: true });
   runtimeState.authToken = response?.authToken?.value || runtimeState.authToken;
   runtimeState.csrfToken = response?.csrfToken?.value || runtimeState.csrfToken;
+  if (response?.graphqlQueries) {
+    runtimeState.graphqlQueries = { ...runtimeState.graphqlQueries, ...response.graphqlQueries };
+  }
   return Boolean(runtimeState.authToken && runtimeState.csrfToken);
 }
 
@@ -328,6 +337,66 @@ async function unblockUser(screenName) {
   await apiPost("/1.1/blocks/destroy.json", { screen_name: screenName });
 }
 
+const listCache = {
+  ownedLists: null,
+  fetchedAt: 0,
+  userIds: new Map()
+};
+
+function normalizeList(list) {
+  return {
+    id: String(list?.id_str || list?.id || ""),
+    name: String(list?.name || ""),
+    mode: String(list?.mode || "public").toLowerCase(),
+    member_count: Number(list?.member_count || 0)
+  };
+}
+
+async function fetchOwnedLists(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && listCache.ownedLists && now - listCache.fetchedAt < 60000) {
+    return listCache.ownedLists;
+  }
+  const params = { count: 100 };
+  if (runtimeState.myHandle) {
+    params.screen_name = runtimeState.myHandle;
+  }
+  const result = await apiGet("/1.1/lists/ownerships.json", params);
+  const lists = Array.isArray(result?.lists) ? result.lists.map(normalizeList).filter((l) => l.id) : [];
+  listCache.ownedLists = lists;
+  listCache.fetchedAt = now;
+  return lists;
+}
+
+async function fetchUserListMemberships(screenName) {
+  const result = await apiGet("/1.1/lists/memberships.json", {
+    screen_name: screenName,
+    filter_to_owned_lists: true,
+    count: 100
+  });
+  const ids = new Set();
+  const lists = Array.isArray(result?.lists) ? result.lists : [];
+  for (const list of lists) {
+    const id = String(list?.id_str || list?.id || "");
+    if (id) ids.add(id);
+  }
+  return ids;
+}
+
+async function addUserToList(listId, screenName) {
+  await apiPost("/1.1/lists/members/create.json", {
+    list_id: listId,
+    screen_name: screenName
+  });
+}
+
+async function removeUserFromList(listId, screenName) {
+  await apiPost("/1.1/lists/members/destroy.json", {
+    list_id: listId,
+    screen_name: screenName
+  });
+}
+
 function isOwnProfilePage() {
   const viewedHandle = extractHandleFromPath();
   runtimeState.currentHandle = viewedHandle;
@@ -357,134 +426,180 @@ function filterUnfollowUsers(users, settings) {
 // ─── Styles ──────────────────────────────────────────
 
 function ensureStyles() {
-  if (document.getElementById("xcleaner-style")) return;
+  if (document.getElementById("xcleaner-style") || !document.head) return;
   const style = document.createElement("style");
   style.id = "xcleaner-style";
   style.textContent = `
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-
     #xcleaner-anchor{display:inline-flex;align-items:center;margin-left:12px}
 
-    .xur-btn{border:none;border-radius:9px;padding:7px 14px;font-weight:600;font-size:12px;line-height:1.15;cursor:pointer;white-space:nowrap;transition:all .2s ease;font-family:'Inter',system-ui,sans-serif}
-    .xur-btn:hover{filter:brightness(1.1);transform:translateY(-1px)}
-    .xur-btn:active{transform:translateY(0);filter:brightness(0.95)}
-    .xur-btn-main{color:#eef2ff;background:linear-gradient(135deg,#4a3aff,#6246ff);box-shadow:0 4px 14px rgba(74,58,255,.35)}
-    .xur-btn-soft{color:#a8b0d4;background:rgba(70,75,120,.35);border:1px solid rgba(120,128,190,.18)}
-    .xur-btn-soft:hover{color:#cfd6ff;background:rgba(70,75,120,.5)}
-    .xur-btn-danger{color:#fff;background:linear-gradient(135deg,#e84393,#fd79a8);box-shadow:0 4px 14px rgba(232,67,147,.3);font-weight:700;font-size:13px;padding:10px 20px;border-radius:10px}
-    .xur-btn-danger:hover{box-shadow:0 6px 20px rgba(232,67,147,.45)}
-    .xur-btn-stop{color:#fff;background:linear-gradient(135deg,#f39c12,#e67e22);box-shadow:0 4px 14px rgba(243,156,18,.3);font-weight:700;font-size:13px;padding:10px 20px;border-radius:10px}
-    .xur-btn-stop:hover{box-shadow:0 6px 20px rgba(243,156,18,.45)}
-    .xur-btn-follow{color:#fff;background:linear-gradient(135deg,#00b894,#00cec9);border:none;border-radius:6px;cursor:pointer;font-weight:600;font-family:'Inter',system-ui,sans-serif;transition:all .2s}
-    .xur-btn-follow:hover{box-shadow:0 2px 10px rgba(0,184,148,.4)}
-    .xur-user-unfollowed{opacity:.55}
-    .xur-btn-close{color:#a8b0d4;background:rgba(80,85,130,.3);border:1px solid rgba(120,128,190,.2);border-radius:8px;padding:5px 12px;font-size:11px;font-weight:600}
-    .xur-btn-close:hover{color:#fff;background:rgba(80,85,130,.5)}
+    .xur-btn{border:none;border-radius:9999px;padding:0 16px;height:32px;font-weight:700;font-size:13px;line-height:1;cursor:pointer;white-space:nowrap;transition:background-color .2s,color .2s,border-color .2s,opacity .2s;font-family:"TwitterChirp",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+    .xur-btn:active{opacity:.85}
+    .xur-btn-main{color:#fff;background:#1d9bf0}
+    .xur-btn-main:hover{background:#1a8cd8}
+    .xur-btn-soft{color:var(--xsw-fg,#0f1419);background:transparent;border:1px solid var(--xsw-btn-border,#cfd9de)}
+    .xur-btn-soft:hover{color:#f4212e;background:rgba(244,33,46,.1);border-color:rgba(244,33,46,.35)}
+    .xur-btn-danger{color:#fff;background:#f4212e;font-weight:700;font-size:14px;height:36px;padding:0 20px}
+    .xur-btn-danger:hover{background:#dc1e29}
+    .xur-btn-stop{color:#0f1419;background:#ffd400;font-weight:700;font-size:14px;height:36px;padding:0 20px}
+    .xur-btn-stop:hover{background:#f2c900}
+    .xur-btn-follow{color:var(--xsw-bg,#fff);background:var(--xsw-fg,#0f1419);border:none;border-radius:9999px;cursor:pointer;font-weight:700;font-size:13px;height:30px;padding:0 14px;font-family:"TwitterChirp",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;transition:opacity .2s}
+    .xur-btn-follow:hover{opacity:.85}
+    .xur-user-unfollowed{opacity:.6}
+    .xur-btn-close{color:var(--xsw-fg,#0f1419);background:transparent;border:none;width:34px;height:34px;border-radius:9999px;padding:0;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background-color .2s;flex-shrink:0}
+    .xur-btn-close svg{width:18px;height:18px;fill:currentColor;pointer-events:none}
+    .xur-btn-close:hover{background:var(--xsw-icon-hover,rgba(15,20,25,.1))}
 
-    .xsw-block-btn{display:none;align-items:center;justify-content:center;width:18px;height:18px;border:none;border-radius:50%;background:transparent;color:#71767b;cursor:pointer;padding:0;margin-left:2px;flex-shrink:0;transition:all .15s;vertical-align:middle}
+    .xsw-block-btn{display:none;align-items:center;justify-content:center;width:18px;height:18px;border:none;border-radius:50%;background:transparent;color:#71767b;cursor:pointer;padding:0;margin-left:2px;flex-shrink:0;transition:background-color .2s,color .2s;vertical-align:middle}
     .xsw-block-btn svg{width:14px;height:14px;fill:currentColor;pointer-events:none}
     .xsw-block-btn:hover{background:rgba(244,33,46,.12);color:#f4212e}
     [data-testid="tweet"]:hover .xsw-block-btn,[data-testid="tweet"] .xsw-block-btn:focus{display:inline-flex}
+    .xsw-list-btn{display:none;align-items:center;justify-content:center;width:18px;height:18px;border:none;border-radius:50%;background:transparent;color:#71767b;cursor:pointer;padding:0;margin-left:2px;flex-shrink:0;transition:background-color .2s,color .2s;vertical-align:middle}
+    .xsw-list-btn svg{width:14px;height:14px;fill:currentColor;pointer-events:none}
+    .xsw-list-btn:hover,.xsw-list-btn.xsw-active{background:rgba(29,155,240,.1);color:#1d9bf0}
+    [data-testid="tweet"]:hover .xsw-list-btn,[data-testid="tweet"] .xsw-list-btn:focus,[data-testid="tweet"] .xsw-list-btn.xsw-active,[data-testid="UserCell"]:hover .xsw-list-btn,[data-testid="UserCell"] .xsw-list-btn:focus,[data-testid="UserCell"] .xsw-list-btn.xsw-active,[data-testid="UserName"] .xsw-list-btn{display:inline-flex}
+
+    .xsw-theme-light{
+      --xsw-bg:#ffffff;--xsw-fg:#0f1419;--xsw-muted:#536471;--xsw-border:#eff3f4;--xsw-btn-border:#cfd9de;
+      --xsw-hover:#f7f9f9;--xsw-icon-hover:rgba(15,20,25,.1);--xsw-badge-bg:#eff3f4;--xsw-check-border:#536471;
+      --xsw-shadow:0 0 15px rgba(101,119,134,.2),0 0 3px 1px rgba(101,119,134,.15)
+    }
+    .xsw-theme-dim{
+      --xsw-bg:#15202b;--xsw-fg:#f7f9f9;--xsw-muted:#8b98a5;--xsw-border:#38444d;--xsw-btn-border:#536471;
+      --xsw-hover:#1e2732;--xsw-icon-hover:rgba(247,249,249,.1);--xsw-badge-bg:#273340;--xsw-check-border:#8b98a5;
+      --xsw-shadow:0 0 15px rgba(136,153,166,.2),0 0 3px 1px rgba(136,153,166,.15)
+    }
+    .xsw-theme-dark{
+      --xsw-bg:#000000;--xsw-fg:#e7e9ea;--xsw-muted:#71767b;--xsw-border:#2f3336;--xsw-btn-border:#536471;
+      --xsw-hover:#16181c;--xsw-icon-hover:rgba(231,233,234,.1);--xsw-badge-bg:#202327;--xsw-check-border:#71767b;
+      --xsw-shadow:0 0 15px rgba(255,255,255,.2),0 0 3px 1px rgba(255,255,255,.15)
+    }
+
+    .xsw-list-popover{
+      position:fixed;z-index:2147483647;width:300px;max-height:380px;display:flex;flex-direction:column;
+      border-radius:16px;background:var(--xsw-bg);color:var(--xsw-fg);box-shadow:var(--xsw-shadow);
+      font-family:"TwitterChirp",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+      overflow:hidden
+    }
+    .xsw-list-pop-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 12px 12px 16px;border-bottom:1px solid var(--xsw-border)}
+    .xsw-list-pop-titles{min-width:0;display:flex;flex-direction:column;gap:1px}
+    .xsw-list-pop-title{font-size:15px;font-weight:700;line-height:20px;color:var(--xsw-fg)}
+    .xsw-list-pop-handle{font-size:13px;line-height:16px;color:var(--xsw-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .xsw-list-pop-actions{display:flex;align-items:center;gap:2px;flex-shrink:0}
+    .xsw-list-pop-icon{border:none;background:transparent;color:var(--xsw-fg);cursor:pointer;width:32px;height:32px;border-radius:9999px;display:inline-flex;align-items:center;justify-content:center;padding:0;transition:background-color .2s}
+    .xsw-list-pop-icon svg{width:18px;height:18px;fill:currentColor;pointer-events:none}
+    .xsw-list-pop-icon:hover{background:var(--xsw-icon-hover)}
+    .xsw-list-pop-body{overflow-y:auto;padding:4px 0;display:flex;flex-direction:column;scrollbar-width:thin;scrollbar-color:var(--xsw-border) transparent}
+    .xsw-list-pop-item{display:flex;align-items:center;gap:12px;padding:10px 16px;cursor:pointer;color:var(--xsw-fg);transition:background-color .2s;user-select:none;border:none;background:transparent;width:100%;text-align:left;font-family:inherit}
+    .xsw-list-pop-item:hover{background:var(--xsw-hover)}
+    .xsw-list-pop-item:disabled{opacity:.55;cursor:wait}
+    .xsw-list-pop-thumb{width:36px;height:36px;border-radius:8px;background:var(--xsw-badge-bg);color:var(--xsw-muted);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+    .xsw-list-pop-thumb svg{width:18px;height:18px;fill:currentColor}
+    .xsw-list-pop-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+    .xsw-list-pop-name-row{display:flex;align-items:center;gap:4px;min-width:0}
+    .xsw-list-pop-name{font-size:15px;font-weight:700;line-height:20px;color:var(--xsw-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .xsw-list-pop-lock{width:14px;height:14px;fill:var(--xsw-muted);flex-shrink:0}
+    .xsw-list-pop-meta{font-size:13px;line-height:16px;color:var(--xsw-muted)}
+    .xsw-list-pop-check{width:20px;height:20px;border-radius:4px;border:2px solid var(--xsw-check-border);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;color:#fff;transition:all .15s;box-sizing:border-box}
+    .xsw-list-pop-check svg{width:14px;height:14px;fill:currentColor;display:none}
+    .xsw-list-pop-check.checked{background:#1d9bf0;border-color:#1d9bf0}
+    .xsw-list-pop-check.checked svg{display:block}
+    .xsw-list-pop-msg{padding:24px 16px;text-align:center;font-size:14px;color:var(--xsw-muted);line-height:20px;display:flex;align-items:center;justify-content:center;gap:10px}
+    .xsw-x-spinner{display:inline-block;width:20px;height:20px;border:2.5px solid rgba(29,155,240,.2);border-top-color:#1d9bf0;border-radius:50%;animation:xur-spin .75s linear infinite}
+    .xsw-list-pop-err{padding:8px 16px;font-size:12px;color:#f4212e;background:rgba(244,33,46,.08);border-top:1px solid var(--xsw-border)}
     .xsw-toast-stack{position:fixed;bottom:40px;left:50%;transform:translateX(-50%);z-index:2147483647;display:flex;flex-direction:column-reverse;gap:8px;pointer-events:none}
-    .xsw-blocked-toast{background:#1d9bf0;color:#fff;padding:10px 20px;border-radius:8px;font-size:13px;font-weight:600;font-family:'Inter',system-ui,sans-serif;box-shadow:0 4px 16px rgba(29,155,240,.4);opacity:0;transition:opacity .25s,margin-top .3s;display:flex;align-items:center;gap:12px;pointer-events:auto;white-space:nowrap}
+    .xsw-blocked-toast{background:#1d9bf0;color:#fff;padding:12px 18px;border-radius:8px;font-size:14px;font-weight:500;font-family:"TwitterChirp",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;box-shadow:0 4px 16px rgba(29,155,240,.35);opacity:0;transition:opacity .25s,margin-top .3s;display:flex;align-items:center;gap:12px;pointer-events:auto;white-space:nowrap}
     .xsw-blocked-toast.xsw-show{opacity:1}
-    .xsw-undo-btn{background:rgba(255,255,255,.25);color:#fff;border:none;border-radius:5px;padding:3px 10px;font-size:12px;font-weight:700;cursor:pointer;font-family:inherit;transition:background .15s}
-    .xsw-undo-btn:hover{background:rgba(255,255,255,.45)}
+    .xsw-undo-btn{background:rgba(255,255,255,.22);color:#fff;border:none;border-radius:9999px;padding:4px 12px;font-size:13px;font-weight:700;cursor:pointer;font-family:inherit;transition:background-color .15s}
+    .xsw-undo-btn:hover{background:rgba(255,255,255,.35)}
 
     #xcleaner-root{
       position:fixed;top:60px;right:20px;z-index:2147483647;
-      width:420px;
+      width:410px;
       max-height:85vh;overflow-y:auto;overflow-x:hidden;
       border-radius:16px;
-      background:linear-gradient(180deg,#1a1830 0%,#151326 50%,#120f21 100%);
-      color:#e0e4f5;
-      box-shadow:0 20px 60px rgba(0,0,0,.55),0 0 0 1px rgba(100,108,170,.12);
-      font-family:'Inter',system-ui,-apple-system,sans-serif;
-      border:1px solid rgba(90,96,150,.15);
+      background:var(--xsw-bg);
+      color:var(--xsw-fg);
+      box-shadow:var(--xsw-shadow);
+      font-family:"TwitterChirp",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+      border:1px solid var(--xsw-border);
       scrollbar-width:thin;
-      scrollbar-color:rgba(100,108,170,.2) transparent
+      scrollbar-color:var(--xsw-border) transparent
     }
     #xcleaner-root::-webkit-scrollbar{width:4px}
     #xcleaner-root::-webkit-scrollbar-track{background:transparent}
-    #xcleaner-root::-webkit-scrollbar-thumb{background:rgba(100,108,170,.25);border-radius:4px}
+    #xcleaner-root::-webkit-scrollbar-thumb{background:var(--xsw-border);border-radius:4px}
 
-    .xur-head{padding:16px 16px 14px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
-    .xur-title{font-size:17px;font-weight:800;line-height:1.2;letter-spacing:-.01em;color:#f0f2ff}
-    .xur-sub{font-size:12px;color:#6b7199;margin-top:3px;font-weight:500}
+    .xur-head{padding:12px 12px 12px 16px;display:flex;justify-content:space-between;align-items:center;gap:12px;border-bottom:1px solid var(--xsw-border)}
+    .xur-title{font-size:19px;font-weight:800;line-height:24px;color:var(--xsw-fg);display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+    .xur-by{font-size:12px;color:#1d9bf0;font-weight:500;text-decoration:none;display:inline-flex;align-items:center;gap:2px}
+    .xur-by:hover{text-decoration:underline}
+    .xur-sub{font-size:13px;color:var(--xsw-muted);margin-top:1px;font-weight:400}
 
-    .xur-stats{display:flex;gap:0;align-items:center;padding:10px 16px;font-size:12px;color:#a0a7cc;font-weight:500;border-top:1px solid rgba(255,255,255,.04);border-bottom:1px solid rgba(255,255,255,.04)}
-    .xur-stat-item{display:flex;align-items:center;gap:6px}
-    .xur-stat-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
-    .xur-stat-dot-blue{background:#6366f1}
-    .xur-stat-dot-orange{background:#f59e0b}
-    .xur-stat-sep{margin:0 10px;color:rgba(255,255,255,.15);font-size:11px}
+    .xur-stats{display:flex;gap:16px;align-items:center;padding:12px 16px;font-size:14px;color:var(--xsw-muted);border-bottom:1px solid var(--xsw-border)}
+    .xur-stat-item{display:flex;align-items:center;gap:4px}
+    .xur-stat-val{color:var(--xsw-fg);font-weight:700}
 
     .xur-body{display:grid;gap:0;padding:0}
 
     .xur-load-shell{padding:16px;display:grid;gap:12px}
-    .xur-load-main{width:100%;padding:12px 16px;border-radius:10px;font-size:13px;font-weight:700}
-    .xur-skeleton{border-radius:12px;padding:16px;background:rgba(22,20,40,.6);border:1px solid rgba(80,86,140,.1);display:grid;gap:10px}
-    .xur-skeleton-line{height:8px;border-radius:999px;background:linear-gradient(90deg,rgba(90,96,150,.08),rgba(110,118,180,.2),rgba(90,96,150,.08));background-size:200% 100%;animation:xur-shimmer 1.8s ease-in-out infinite}
+    .xur-load-main{width:100%;height:40px;border-radius:9999px;font-size:15px;font-weight:700}
+    .xur-skeleton{border-radius:12px;padding:14px;background:var(--xsw-hover);border:1px solid var(--xsw-border);display:grid;gap:10px}
+    .xur-skeleton-line{height:10px;border-radius:999px;background:linear-gradient(90deg,var(--xsw-badge-bg),var(--xsw-border),var(--xsw-badge-bg));background-size:200% 100%;animation:xur-shimmer 1.8s ease-in-out infinite}
     @keyframes xur-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
 
     .xur-btn-loading{opacity:.7;cursor:not-allowed;display:flex;align-items:center;justify-content:center;gap:8px}
-    .xur-spinner{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,255,255,.2);border-top-color:#fff;border-radius:50%;animation:xur-spin .7s linear infinite}
+    .xur-spinner{display:inline-block;width:16px;height:16px;border:2px solid rgba(255,255,255,.3);border-top-color:#fff;border-radius:50%;animation:xur-spin .7s linear infinite}
     @keyframes xur-spin{to{transform:rotate(360deg)}}
-    .xur-load-progress{font-size:12px;color:#a78bfa;font-weight:600;text-align:center;padding:4px 0;animation:xur-pulse 1.5s ease-in-out infinite}
-    @keyframes xur-pulse{0%,100%{opacity:1}50%{opacity:.6}}
+    .xur-load-progress{font-size:13px;color:#1d9bf0;font-weight:500;text-align:center;padding:2px 0}
 
-    .xur-card{border-top:1px solid rgba(255,255,255,.04)}
-    .xur-card-head{display:flex;align-items:center;justify-content:space-between;padding:12px 16px 8px;font-size:13px;font-weight:700;color:#e0e4f5;cursor:pointer}
+    .xur-card{border-bottom:1px solid var(--xsw-border)}
+    .xur-card-head{display:flex;align-items:center;justify-content:space-between;padding:12px 16px 8px;font-size:14px;font-weight:700;color:var(--xsw-fg)}
     .xur-card-head-left{display:flex;align-items:center;gap:8px}
-    .xur-card-head-icon{font-size:14px;opacity:.85}
-    .xur-card-chevron{color:#4a4e6e;font-size:14px;transition:transform .2s}
-    .xur-card-body{padding:4px 16px 12px}
+    .xur-card-head-icon{width:16px;height:16px;fill:var(--xsw-muted);flex-shrink:0}
+    .xur-card-body{padding:2px 16px 12px}
 
-    .xur-choice-row{display:flex;gap:0;background:rgba(30,28,52,.7);padding:3px;border-radius:10px;border:1px solid rgba(80,86,140,.12)}
-    .xur-choice{border:none;background:transparent;color:#7a7fa6;padding:7px 10px;border-radius:8px;font-size:11px;font-weight:500;cursor:pointer;flex:1;text-align:center;transition:all .18s ease;font-family:'Inter',system-ui,sans-serif}
-    .xur-choice:hover{color:#b5bbe5}
-    .xur-choice-active{background:linear-gradient(135deg,#4338ca,#5b4bff);color:#f4f7ff;font-weight:600;box-shadow:0 2px 8px rgba(67,56,202,.35)}
+    .xur-choice-row{display:flex;gap:2px;background:var(--xsw-badge-bg);padding:3px;border-radius:9999px}
+    .xur-choice{border:none;background:transparent;color:var(--xsw-muted);padding:6px 10px;border-radius:9999px;font-size:13px;font-weight:500;cursor:pointer;flex:1;text-align:center;transition:background-color .15s,color .15s;font-family:inherit}
+    .xur-choice:hover{color:var(--xsw-fg)}
+    .xur-choice-active{background:var(--xsw-bg);color:var(--xsw-fg);font-weight:700;box-shadow:0 1px 3px rgba(0,0,0,.14)}
 
-    .xur-toggle-row{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;font-size:13px;font-weight:700;color:#e0e4f5}
+    .xur-toggle-row{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;font-size:14px;font-weight:700;color:var(--xsw-fg)}
     .xur-toggle-left{display:flex;align-items:center;gap:8px}
-    .xur-toggle-icon{font-size:14px}
-    .xur-switch{position:relative;width:40px;height:22px;border-radius:999px;background:rgba(60,65,100,.5);border:none;cursor:pointer;transition:background .2s ease;flex-shrink:0}
-    .xur-switch::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#e0e4f5;transition:left .2s ease;box-shadow:0 1px 3px rgba(0,0,0,.3)}
-    .xur-switch-on{background:linear-gradient(135deg,#4338ca,#5b4bff)}
+    .xur-switch{position:relative;width:40px;height:22px;border-radius:9999px;background:#939ba7;border:none;cursor:pointer;transition:background-color .2s ease;flex-shrink:0}
+    .xur-switch::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:left .2s ease;box-shadow:0 1px 3px rgba(0,0,0,.25)}
+    .xur-switch-on{background:#1d9bf0}
     .xur-switch-on::after{left:21px}
 
-
-
-    .xur-field{display:grid;gap:4px;font-size:11px;color:#8892b8;font-weight:500}
-    .xur-field input,.xur-field select,.xur-field textarea{border:1px solid rgba(80,86,140,.18);border-radius:8px;padding:7px 10px;font-size:11px;background:rgba(25,23,45,.7);color:#e0e4f5;font-family:'Inter',system-ui,sans-serif;transition:border-color .2s}
-    .xur-field input:focus,.xur-field select:focus,.xur-field textarea:focus{outline:none;border-color:rgba(100,108,170,.4)}
+    .xur-field{display:grid;gap:4px;font-size:13px;color:var(--xsw-muted)}
+    .xur-field input,.xur-field select,.xur-field textarea{border:1px solid var(--xsw-btn-border);border-radius:8px;padding:8px 12px;font-size:14px;background:transparent;color:var(--xsw-fg);font-family:inherit;transition:border-color .15s,box-shadow .15s}
+    .xur-field input:focus,.xur-field select:focus,.xur-field textarea:focus{outline:none;border-color:#1d9bf0;box-shadow:0 0 0 1px #1d9bf0}
     .xur-field textarea{min-height:60px;resize:vertical}
 
-    .xur-status{font-size:11px;color:#6b7199;line-height:1.4;padding:0 16px}
-
-    .xur-footer{padding:12px 16px 14px;border-top:1px solid rgba(255,255,255,.05);display:grid;gap:10px}
-    .xur-footer-count{font-size:12px;font-weight:600;color:#8892b8}
-    .xur-footer-count span{color:#a78bfa}
-    .xur-footer-actions{display:flex;gap:8px;align-items:center}
-    .xur-btn-preview{color:#8e93bb;background:rgba(50,48,80,.5);border:1px solid rgba(80,86,140,.18);border-radius:9px;padding:8px 16px;font-size:12px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:5px;transition:all .2s;font-family:'Inter',system-ui,sans-serif;flex:1;justify-content:center}
-    .xur-btn-preview:hover{color:#cfd6ff;background:rgba(50,48,80,.7)}
-    .xur-btn-preview-icon{font-size:11px;opacity:.6}
+    .xur-footer{padding:12px 16px 14px;display:grid;gap:10px}
+    .xur-footer-count{font-size:13px;color:var(--xsw-muted)}
+    .xur-footer-count span{color:var(--xsw-fg);font-weight:700}
+    .xur-footer-actions{display:flex;gap:10px;align-items:center}
+    .xur-btn-preview{color:var(--xsw-fg);background:transparent;border:1px solid var(--xsw-btn-border);border-radius:9999px;height:36px;padding:0 16px;font-size:14px;font-weight:700;cursor:pointer;display:flex;align-items:center;gap:6px;transition:background-color .2s;font-family:inherit;flex:1;justify-content:center}
+    .xur-btn-preview:hover{background:var(--xsw-hover)}
+    .xur-btn-preview-icon{width:16px;height:16px;fill:currentColor}
     .xur-btn-unfollow-all{flex:1}
 
-    .xur-list{display:grid;gap:6px;margin-top:6px}
-    .xur-user{display:grid;grid-template-columns:32px 1fr auto;gap:8px;align-items:center;border:1px solid rgba(80,86,140,.1);border-radius:10px;padding:8px;background:rgba(20,18,35,.5)}
-    .xur-avatar{width:32px;height:32px;border-radius:50%;background:#2a2850;object-fit:cover}
-    .xur-name{font-size:11px;font-weight:700;line-height:1.2;color:#f0f2ff}
-    .xur-handle,.xur-meta{font-size:10px;color:#6b7199;line-height:1.3}
-    .xur-chip{display:inline-block;padding:1px 5px;border-radius:999px;background:rgba(60,58,100,.3);font-size:9px;color:#9da4d8;margin:2px 3px 0 0}
+    .xur-list{display:flex;flex-direction:column}
+    .xur-user{display:grid;grid-template-columns:40px 1fr auto;gap:12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--xsw-border);transition:background-color .2s}
+    .xur-user:hover{background:var(--xsw-hover)}
+    .xur-avatar{width:40px;height:40px;border-radius:50%;background:var(--xsw-badge-bg);object-fit:cover;display:block}
+    .xur-name{font-size:15px;font-weight:700;line-height:20px;color:var(--xsw-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .xur-handle{font-size:13px;color:var(--xsw-muted);line-height:18px}
+    .xur-meta{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
+    .xur-chip{display:inline-block;padding:2px 6px;border-radius:4px;background:var(--xsw-badge-bg);font-size:11px;color:var(--xsw-muted);line-height:14px}
 
-    .xur-list-wrap{padding:12px 16px}
-    .xur-list-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:12px;font-weight:600;color:#a0a7cc}
-    .xur-list-meta{font-size:11px;color:#6b7199}
-    .xur-results-empty{padding:14px 0;color:#6b7199;font-size:12px;text-align:center}
+    .xur-list-wrap{padding:0}
+    .xur-list-head{display:flex;justify-content:space-between;align-items:center;padding:10px 16px;border-bottom:1px solid var(--xsw-border);font-size:14px;font-weight:700;color:var(--xsw-fg)}
+    .xur-list-meta{font-size:12px;font-weight:400;color:var(--xsw-muted)}
+    .xur-results-empty{padding:24px 16px;color:var(--xsw-muted);font-size:14px;text-align:center}
 
     .xur-inline-input{margin-top:8px}
-    .xur-preview-wrap{border-top:1px solid rgba(255,255,255,.04);max-height:300px;overflow-y:auto}
+    .xur-preview-wrap{border-top:1px solid var(--xsw-border);max-height:320px;overflow-y:auto}
   `;
   document.head.appendChild(style);
 }
@@ -500,12 +615,12 @@ function renderUserRows(users) {
   return users.map((user) => {
     const isUnfollowed = runtimeState.unfollowedSet.has(user.screen_name);
     const actionBtn = isUnfollowed
-      ? `<button class="xur-btn xur-btn-follow" data-refollow="${escapeHtml(user.screen_name)}" style="font-size:10px;padding:4px 8px">Follow</button>`
-      : `<button class="xur-btn xur-btn-soft" data-single="${escapeHtml(user.screen_name)}" style="font-size:10px;padding:4px 8px">Unfollow</button>`;
+      ? `<button class="xur-btn xur-btn-follow" data-refollow="${escapeHtml(user.screen_name)}">Follow</button>`
+      : `<button class="xur-btn xur-btn-soft" data-single="${escapeHtml(user.screen_name)}" style="height:30px;padding:0 12px">Unfollow</button>`;
     return `
     <div class="xur-user${isUnfollowed ? " xur-user-unfollowed" : ""}">
       <a href="https://x.com/${escapeHtml(user.screen_name)}" target="_blank" rel="noopener"><img class="xur-avatar" src="${escapeHtml(user.profile_image_url_https)}" /></a>
-      <div>
+      <div style="min-width:0">
         <div class="xur-name">${escapeHtml(user.name)}</div>
         <div class="xur-handle">@${escapeHtml(user.screen_name)}</div>
         <div class="xur-meta">
@@ -528,6 +643,7 @@ async function renderPanel() {
     ui.root.id = "xcleaner-root";
     document.body.appendChild(ui.root);
   }
+  ui.root.className = detectXTheme();
 
   const prevScroll = ui.root?.querySelector(".xur-preview-wrap")?.scrollTop ?? 0;
 
@@ -561,15 +677,16 @@ async function renderPanel() {
   } else {
     bodyContent = `
       <div class="xur-stats">
-        <span class="xur-stat-item"><span class="xur-stat-dot xur-stat-dot-blue"></span>Following: ${formatCount(runtimeState.unfollowUsers.length)}</span>
-        <span class="xur-stat-sep">|</span>
-        <span class="xur-stat-item"><span class="xur-stat-dot xur-stat-dot-orange"></span>Selected: ${formatCount(users.length)}</span>
+        <span class="xur-stat-item"><span class="xur-stat-val">${formatCount(runtimeState.unfollowUsers.length)}</span> Following</span>
+        <span class="xur-stat-item"><span class="xur-stat-val">${formatCount(users.length)}</span> Selected</span>
       </div>
 
       <div class="xur-card">
         <div class="xur-card-head">
-          <div class="xur-card-head-left"><span class="xur-card-head-icon">🌙</span>Inactive days &gt; (0 = no limit)</div>
-          <span class="xur-card-chevron">›</span>
+          <div class="xur-card-head-left">
+            <svg class="xur-card-head-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C6.486 2 2 6.486 2 12s4.486 10 10 10 10-4.486 10-10S17.514 2 12 2zm0 18c-4.411 0-8-3.589-8-8s3.589-8 8-8 8 3.589 8 8-3.589 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67V7z"/></svg>
+            Inactive days &gt; (0 = no limit)
+          </div>
         </div>
         <div class="xur-card-body">
           <div class="xur-choice-row">
@@ -587,8 +704,10 @@ async function renderPanel() {
 
       <div class="xur-card">
         <div class="xur-card-head">
-          <div class="xur-card-head-left"><span class="xur-card-head-icon">👥</span>Followers &lt; (0 = no limit)</div>
-          <span class="xur-card-chevron">›</span>
+          <div class="xur-card-head-left">
+            <svg class="xur-card-head-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg>
+            Followers &lt; (0 = no limit)
+          </div>
         </div>
         <div class="xur-card-body">
           <div class="xur-choice-row">
@@ -605,29 +724,36 @@ async function renderPanel() {
 
       <div class="xur-card">
         <div class="xur-card-head">
-          <div class="xur-card-head-left"><span class="xur-card-head-icon">⚡</span>Speed</div>
-          <span class="xur-card-chevron">›</span>
+          <div class="xur-card-head-left">
+            <svg class="xur-card-head-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L3 14h8l-1 8 10-12h-8l1-8z"/></svg>
+            Speed
+          </div>
         </div>
         <div class="xur-card-body">
           <div class="xur-choice-row">
-            ${renderChoiceButton("speed", "slow", "🐢 Slow", speedPreset)}
-            ${renderChoiceButton("speed", "normal", "🚶 Normal", speedPreset)}
-            ${renderChoiceButton("speed", "fast", "⚡ Fast", speedPreset)}
+            ${renderChoiceButton("speed", "slow", "Slow", speedPreset)}
+            ${renderChoiceButton("speed", "normal", "Normal", speedPreset)}
+            ${renderChoiceButton("speed", "fast", "Fast", speedPreset)}
           </div>
         </div>
       </div>
 
       <div class="xur-card">
         <div class="xur-toggle-row">
-          <div class="xur-toggle-left"><span class="xur-toggle-icon">🤝</span>Protect Follow-back</div>
+          <div class="xur-toggle-left">
+            <svg class="xur-card-head-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l7 4v6c0 5.25-3.4 9.74-7 11-3.6-1.26-7-5.75-7-11V6l7-4z"/></svg>
+            Protect Follow-back
+          </div>
           <button class="xur-switch ${settings.protectFollowBack ? "xur-switch-on" : ""}" id="xur-protect-switch" aria-pressed="${settings.protectFollowBack ? "true" : "false"}"></button>
         </div>
       </div>
 
       <div class="xur-card">
         <div class="xur-card-head">
-          <div class="xur-card-head-left"><span class="xur-card-head-icon">🛡️</span>Protected accounts</div>
-          <span class="xur-card-chevron">›</span>
+          <div class="xur-card-head-left">
+            <svg class="xur-card-head-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z"/></svg>
+            Protected accounts
+          </div>
         </div>
         <div class="xur-card-body">
           <label class="xur-field">
@@ -640,7 +766,7 @@ async function renderPanel() {
         <div class="xur-footer-count"><span>${formatCount(users.length)}</span> users selected</div>
         <div class="xur-footer-actions">
           <button class="xur-btn-preview ${runtimeState.previewLoading ? "xur-btn-loading" : ""}" data-preview="1" ${runtimeState.previewLoading ? "disabled" : ""}>
-            ${runtimeState.previewLoading ? '<span class="xur-spinner"></span>Loading...' : '<span class="xur-btn-preview-icon">💻</span>Preview'}
+            ${runtimeState.previewLoading ? '<span class="xsw-x-spinner" style="width:16px;height:16px"></span>Loading...' : '<svg class="xur-btn-preview-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/></svg>Preview'}
           </button>
           ${runtimeState.running
             ? '<button class="xur-btn xur-btn-stop xur-btn-unfollow-all" data-stop="1">Stop</button>'
@@ -664,10 +790,10 @@ async function renderPanel() {
   ui.root.innerHTML = `
     <div class="xur-head">
       <div>
-        <div class="xur-title">XSweep<a href="https://x.com/token_garden" target="_blank" style="font-size:11px;color:#a78bfa;margin-left:8px;font-weight:600;text-decoration:none;opacity:0.8;transition:opacity 0.2s;display:inline-flex;align-items:center;" onmouseover="this.style.opacity='1'" onmouseout="this.style.opacity='0.8'">by <svg viewBox="0 0 24 24" aria-hidden="true" style="width:10px;height:10px;margin-left:3px;margin-right:3px;fill:currentColor;"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"></path></svg>token_garden</a></div>
+        <div class="xur-title">XSweep<a class="xur-by" href="https://x.com/token_garden" target="_blank">by <svg viewBox="0 0 24 24" aria-hidden="true" style="width:11px;height:11px;fill:currentColor;"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"></path></svg>token_garden</a></div>
         <div class="xur-sub">@${escapeHtml(viewedHandle || runtimeState.myHandle || "-")}</div>
       </div>
-      <button class="xur-btn xur-btn-close" data-close="1">Close</button>
+      <button class="xur-btn-close" data-close="1" title="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.59 12L4.54 5.96l1.42-1.42L12 10.59l6.04-6.05 1.42 1.42L13.41 12l6.05 6.04-1.42 1.42L12 13.41l-6.04 6.05-1.42-1.42L10.59 12z"/></svg></button>
     </div>
     <div class="xur-body">
       ${bodyContent}
@@ -914,12 +1040,17 @@ function ensureAnchor() {
   }
 
   const handle = runtimeState.myHandle || runtimeState.currentHandle;
-  const followingLink = handle && document.querySelector(`a[href="/${handle}/following"]`);
+  const followingLink = (handle && document.querySelector(`a[href="/${handle}/following" i]`))
+    || document.querySelector('[data-testid="primaryColumn"] a[href$="/following" i]');
   const host = followingLink?.parentElement?.parentElement;
 
   if (!host) {
     ui.anchor?.remove();
     ui.anchor = null;
+    return;
+  }
+
+  if (ui.anchor && ui.anchor.parentElement === host && ui.anchor.querySelector("#xcleaner-open")) {
     return;
   }
 
@@ -1047,57 +1178,307 @@ function showBlockedToast(screenName, tweetEl) {
   toast._timer = setTimeout(() => dismissToast(toast, tweetEl), 5000);
 }
 
-function injectBlockButtons() {
+let activeListPopover = null;
+
+function closeListPopover() {
+  if (!activeListPopover) return;
+  activeListPopover.anchor?.classList.remove("xsw-active");
+  activeListPopover.el?.remove();
+  if (activeListPopover.onDocClick) {
+    document.removeEventListener("mousedown", activeListPopover.onDocClick, true);
+  }
+  if (activeListPopover.onKeyDown) {
+    document.removeEventListener("keydown", activeListPopover.onKeyDown, true);
+  }
+  activeListPopover = null;
+}
+
+function detectXTheme() {
+  const bg = getComputedStyle(document.body).backgroundColor || getComputedStyle(document.documentElement).backgroundColor || "";
+  const match = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+  if (!match) return "xsw-theme-light";
+  const r = Number(match[1]);
+  const g = Number(match[2]);
+  const b = Number(match[3]);
+  if (r + g + b > 500) return "xsw-theme-light";
+  if (b > r + 10) return "xsw-theme-dim";
+  return "xsw-theme-dark";
+}
+
+function positionListPopover(popover, anchorBtn) {
+  const rect = anchorBtn.getBoundingClientRect();
+  const popWidth = 300;
+  const popHeight = popover.offsetHeight || 260;
+  const left = Math.min(Math.max(8, rect.left), window.innerWidth - popWidth - 8);
+  let top = rect.bottom + 6;
+  if (top + popHeight > window.innerHeight - 8 && rect.top - popHeight - 6 >= 8) {
+    top = rect.top - popHeight - 6;
+  }
+  popover.style.left = `${Math.round(left)}px`;
+  popover.style.top = `${Math.round(top)}px`;
+}
+
+async function openListPopover(screenName, anchorBtn) {
+  if (activeListPopover?.anchor === anchorBtn) {
+    closeListPopover();
+    return;
+  }
+  closeListPopover();
   ensureStyles();
-  const tweets = document.querySelectorAll('[data-testid="tweet"]');
-  for (const tweet of tweets) {
-    if (tweet.querySelector(".xsw-block-btn")) continue;
-    if (tweet.closest('[data-testid="placementTracking"]')) continue;
 
-    const userNameEl = tweet.querySelector('[data-testid="User-Name"]');
-    if (!userNameEl) continue;
+  const popover = document.createElement("div");
+  popover.className = `xsw-list-popover ${detectXTheme()}`;
+  popover.addEventListener("click", (e) => e.stopPropagation());
+  popover.addEventListener("mousedown", (e) => e.stopPropagation());
 
-    const handleLink = userNameEl.querySelector('a[href^="/"][role="link"]');
-    if (!handleLink) continue;
-    const href = handleLink.getAttribute("href") || "";
-    const match = href.match(/^\/([A-Za-z0-9_]{1,15})$/);
-    if (!match) continue;
-    const screenName = match[1];
+  anchorBtn.classList.add("xsw-active");
+  document.body.appendChild(popover);
 
-    if (runtimeState.myHandle && screenName.toLowerCase() === runtimeState.myHandle) continue;
+  const onDocClick = (e) => {
+    if (!popover.contains(e.target) && !anchorBtn.contains(e.target)) {
+      closeListPopover();
+    }
+  };
+  const onKeyDown = (e) => {
+    if (e.key === "Escape") closeListPopover();
+  };
+  document.addEventListener("mousedown", onDocClick, true);
+  document.addEventListener("keydown", onKeyDown, true);
 
-    const btn = document.createElement("button");
-    btn.className = "xsw-block-btn";
-    btn.title = `Block @${screenName}`;
-    btn.innerHTML = `<svg viewBox="0 0 24 24"><path d="M12 3.75c-4.56 0-8.25 3.69-8.25 8.25s3.69 8.25 8.25 8.25 8.25-3.69 8.25-8.25S16.56 3.75 12 3.75zM2.25 12c0-5.385 4.365-9.75 9.75-9.75s9.75 4.365 9.75 9.75-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12zm4.396-5.304a.75.75 0 011.06 0l10.598 10.598a.75.75 0 01-1.06 1.06L6.646 7.756a.75.75 0 010-1.06z"/></svg>`;
-    btn.addEventListener("click", async (e) => {
+  activeListPopover = { el: popover, anchor: anchorBtn, onDocClick, onKeyDown };
+
+  const state = {
+    loading: true,
+    error: "",
+    lists: [],
+    memberships: new Set(),
+    busyIds: new Set()
+  };
+
+  const lockSvg = `<svg class="xsw-list-pop-lock" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 7H17v-.25c0-2.76-2.24-5-5-5s-5 2.24-5 5V7h-.5C5.12 7 4 8.12 4 9.5v9C4 19.88 5.12 21 6.5 21h11c1.38 0 2.5-1.12 2.5-2.5v-9C20 8.12 18.88 7 17.5 7zM12 3.75c1.66 0 3 1.34 3 3V7H9v-.25c0-1.66 1.34-3 3-3zm1 11.75v2h-2v-2c-.59-.35-1-.98-1-1.72 0-1.1.9-2 2-2s2 .9 2 2c0 .74-.41 1.37-1 1.72z"/></svg>`;
+  const listThumbSvg = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4.5C3 3.12 4.12 2 5.5 2h13C19.88 2 21 3.12 21 4.5v15c0 1.38-1.12 2.5-2.5 2.5h-13C4.12 22 3 20.88 3 19.5v-15zM5.5 4c-.28 0-.5.22-.5.5v15c0 .28.22.5.5.5h13c.28 0 .5-.22.5-.5v-15c0-.28-.22-.5-.5-.5h-13zM16 10H8V8h8v2zm-8 2h8v2H8v-2zm5 4H8v2h5v-2z"/></svg>`;
+  const checkSvg = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.64 18.952l-5.55-4.861 1.317-1.504 3.951 3.459 8.459-10.948L19.4 6.32 9.64 18.952z"/></svg>`;
+  const refreshSvg = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4c-4.42 0-8 3.58-8 8H1l4 4 4-4H6c0-3.31 2.69-6 6-6 1.66 0 3.16.67 4.24 1.76l1.42-1.42C16.21 4.9 14.21 4 12 4zm7 4l-4 4h3c0 3.31-2.69 6-6 6-1.66 0-3.16-.67-4.24-1.76l-1.42 1.42C7.79 19.1 9.79 20 12 20c4.42 0 8-3.58 8-8h3l-4-4z"/></svg>`;
+  const closeSvg = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.59 12L4.54 5.96l1.42-1.42L12 10.59l6.04-6.05 1.42 1.42L13.41 12l6.05 6.04-1.42 1.42L12 13.41l-6.04 6.05-1.42-1.42L10.59 12z"/></svg>`;
+
+  const renderPopover = () => {
+    if (!activeListPopover || activeListPopover.el !== popover) return;
+    let bodyHtml = "";
+    if (state.loading) {
+      bodyHtml = `<div class="xsw-list-pop-msg"><span class="xsw-x-spinner"></span></div>`;
+    } else if (!state.lists.length) {
+      bodyHtml = `<div class="xsw-list-pop-msg">${state.error ? escapeHtml(state.error) : "暂无列表"}</div>`;
+    } else {
+      bodyHtml = state.lists.map((list) => {
+        const checked = state.memberships.has(list.id);
+        const busy = state.busyIds.has(list.id);
+        return `
+          <button type="button" class="xsw-list-pop-item" data-list-id="${escapeHtml(list.id)}" ${busy ? "disabled" : ""}>
+            <span class="xsw-list-pop-thumb">${listThumbSvg}</span>
+            <span class="xsw-list-pop-info">
+              <span class="xsw-list-pop-name-row">
+                <span class="xsw-list-pop-name">${escapeHtml(list.name)}</span>
+                ${list.mode === "private" ? lockSvg : ""}
+              </span>
+              <span class="xsw-list-pop-meta">${formatCount(list.member_count)} 位成员</span>
+            </span>
+            <span class="xsw-list-pop-check${checked ? " checked" : ""}">${checkSvg}</span>
+          </button>`;
+      }).join("");
+    }
+
+    popover.innerHTML = `
+      <div class="xsw-list-pop-head">
+        <div class="xsw-list-pop-titles">
+          <div class="xsw-list-pop-title">从列表中添加/移除</div>
+          <div class="xsw-list-pop-handle">@${escapeHtml(screenName)}</div>
+        </div>
+        <div class="xsw-list-pop-actions">
+          <button type="button" class="xsw-list-pop-icon" data-pop-refresh="1" title="刷新列表">${refreshSvg}</button>
+          <button type="button" class="xsw-list-pop-icon" data-pop-close="1" title="关闭">${closeSvg}</button>
+        </div>
+      </div>
+      <div class="xsw-list-pop-body">${bodyHtml}</div>
+      ${state.error && state.lists.length ? `<div class="xsw-list-pop-err">${escapeHtml(state.error)}</div>` : ""}
+    `;
+
+    positionListPopover(popover, anchorBtn);
+
+    popover.querySelector("[data-pop-close='1']")?.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      btn.disabled = true;
-      btn.style.opacity = "0.4";
-      try {
-        await blockUser(screenName);
-        const article = btn.closest('[data-testid="tweet"]');
-        if (article) {
-          article._xswOrigStyle = { transition: article.style.transition, opacity: article.style.opacity, maxHeight: article.style.maxHeight, overflow: article.style.overflow, padding: article.style.padding, margin: article.style.margin };
-          article.style.transition = "opacity .3s, max-height .3s";
-          article.style.opacity = "0";
-          article.style.maxHeight = article.offsetHeight + "px";
-          article.style.overflow = "hidden";
-          setTimeout(() => { article.style.maxHeight = "0"; article.style.padding = "0"; article.style.margin = "0"; }, 300);
-        }
-        showBlockedToast(screenName, article);
-      } catch (error) {
-        btn.disabled = false;
-        btn.style.opacity = "";
-        console.warn("[XSweep] Block failed:", error);
-      }
+      closeListPopover();
     });
 
-    const lastLink = [...userNameEl.querySelectorAll('a[role="link"]')].pop();
-    if (lastLink) {
-      lastLink.parentElement.insertBefore(btn, lastLink.nextSibling);
+    popover.querySelector("[data-pop-refresh='1']")?.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      loadData(true);
+    });
+
+    popover.querySelectorAll("[data-list-id]").forEach((itemBtn) => {
+      itemBtn.addEventListener("click", async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const listId = itemBtn.getAttribute("data-list-id");
+        if (!listId || state.busyIds.has(listId)) return;
+
+        const wasMember = state.memberships.has(listId);
+        state.busyIds.add(listId);
+        state.error = "";
+        renderPopover();
+
+        try {
+          if (wasMember) {
+            await removeUserFromList(listId, screenName);
+            state.memberships.delete(listId);
+          } else {
+            await addUserToList(listId, screenName);
+            state.memberships.add(listId);
+          }
+          const targetList = state.lists.find((l) => l.id === listId);
+          if (targetList) {
+            targetList.member_count = Math.max(0, targetList.member_count + (wasMember ? -1 : 1));
+          }
+        } catch (err) {
+          state.error = String(err?.message || err || "Failed to update list");
+        } finally {
+          state.busyIds.delete(listId);
+          renderPopover();
+        }
+      });
+    });
+  };
+
+  const loadData = async (forceRefresh = false) => {
+    state.loading = true;
+    state.error = "";
+    renderPopover();
+    try {
+      const [lists, memberships] = await Promise.all([
+        fetchOwnedLists(forceRefresh),
+        fetchUserListMemberships(screenName)
+      ]);
+      state.lists = lists;
+      state.memberships = memberships;
+    } catch (err) {
+      state.error = String(err?.message || err || "Failed to load lists");
+    } finally {
+      state.loading = false;
+      renderPopover();
     }
+  };
+
+  await loadData(false);
+}
+
+function createListButton(screenName) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "xsw-list-btn";
+  btn.title = `Add/remove @${screenName} in Lists`;
+  btn.innerHTML = `<svg viewBox="0 0 24 24"><path d="M3 5.5A1.5 1.5 0 014.5 4h11a1.5 1.5 0 010 3h-11A1.5 1.5 0 013 5.5zm0 6A1.5 1.5 0 014.5 10h11a1.5 1.5 0 010 3h-11A1.5 1.5 0 013 11.5zm0 6A1.5 1.5 0 014.5 16h7a1.5 1.5 0 010 3h-7A1.5 1.5 0 013 17.5zm15.25-3.25a.75.75 0 011.5 0v2.5h2.5a.75.75 0 010 1.5h-2.5v2.5a.75.75 0 01-1.5 0v-2.5h-2.5a.75.75 0 010-1.5h2.5v-2.5z"/></svg>`;
+  btn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openListPopover(screenName, btn);
+  });
+  return btn;
+}
+
+function injectBlockButtons() {
+  ensureStyles();
+
+  // 1. Tweets (including quoted tweets' User-Name)
+  const tweets = document.querySelectorAll('[data-testid="tweet"]');
+  for (const tweet of tweets) {
+    if (tweet.closest('[data-testid="placementTracking"]')) continue;
+
+    const userNameEls = tweet.querySelectorAll('[data-testid="User-Name"]');
+    for (const userNameEl of userNameEls) {
+      if (userNameEl.querySelector(".xsw-list-btn")) continue;
+
+      const handleLink = userNameEl.querySelector('a[href^="/"][role="link"]');
+      if (!handleLink) continue;
+      const href = handleLink.getAttribute("href") || "";
+      const match = href.match(/^\/([A-Za-z0-9_]{1,15})$/);
+      if (!match) continue;
+      const screenName = match[1];
+
+      if (runtimeState.myHandle && screenName.toLowerCase() === runtimeState.myHandle) continue;
+
+      const lastLink = [...userNameEl.querySelectorAll('a[role="link"]')].pop();
+      if (!lastLink || !lastLink.parentElement) continue;
+
+      let blockBtn = userNameEl.querySelector(".xsw-block-btn");
+      if (!blockBtn) {
+        blockBtn = document.createElement("button");
+        blockBtn.type = "button";
+        blockBtn.className = "xsw-block-btn";
+        blockBtn.title = `Block @${screenName}`;
+        blockBtn.innerHTML = `<svg viewBox="0 0 24 24"><path d="M12 3.75c-4.56 0-8.25 3.69-8.25 8.25s3.69 8.25 8.25 8.25 8.25-3.69 8.25-8.25S16.56 3.75 12 3.75zM2.25 12c0-5.385 4.365-9.75 9.75-9.75s9.75 4.365 9.75 9.75-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12zm4.396-5.304a.75.75 0 011.06 0l10.598 10.598a.75.75 0 01-1.06 1.06L6.646 7.756a.75.75 0 010-1.06z"/></svg>`;
+        blockBtn.addEventListener("click", async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          blockBtn.disabled = true;
+          blockBtn.style.opacity = "0.4";
+          try {
+            await blockUser(screenName);
+            const article = blockBtn.closest('[data-testid="tweet"]');
+            if (article) {
+              article._xswOrigStyle = { transition: article.style.transition, opacity: article.style.opacity, maxHeight: article.style.maxHeight, overflow: article.style.overflow, padding: article.style.padding, margin: article.style.margin };
+              article.style.transition = "opacity .3s, max-height .3s";
+              article.style.opacity = "0";
+              article.style.maxHeight = article.offsetHeight + "px";
+              article.style.overflow = "hidden";
+              setTimeout(() => { article.style.maxHeight = "0"; article.style.padding = "0"; article.style.margin = "0"; }, 300);
+            }
+            showBlockedToast(screenName, article);
+          } catch (error) {
+            blockBtn.disabled = false;
+            blockBtn.style.opacity = "";
+            console.warn("[XSweep] Block failed:", error);
+          }
+        });
+        lastLink.parentElement.insertBefore(blockBtn, lastLink.nextSibling);
+      }
+
+      const listBtn = createListButton(screenName);
+      blockBtn.parentElement.insertBefore(listBtn, blockBtn.nextSibling);
+    }
+  }
+
+  // 2. UserCell (Following/Followers/Search/Who to follow)
+  const userCells = document.querySelectorAll('[data-testid="UserCell"]');
+  for (const cell of userCells) {
+    if (cell.querySelector(".xsw-list-btn")) continue;
+    const links = [...cell.querySelectorAll('a[href^="/"][role="link"]')].filter((a) => {
+      const h = a.getAttribute("href") || "";
+      return /^\/([A-Za-z0-9_]{1,15})$/.test(h) && !a.querySelector("img");
+    });
+    const handleLink = links.find((a) => textOf(a).startsWith("@")) || links.pop();
+    if (!handleLink || !handleLink.parentElement) continue;
+    const match = (handleLink.getAttribute("href") || "").match(/^\/([A-Za-z0-9_]{1,15})$/);
+    if (!match) continue;
+    const screenName = match[1];
+    if (runtimeState.myHandle && screenName.toLowerCase() === runtimeState.myHandle) continue;
+
+    const listBtn = createListButton(screenName);
+    handleLink.parentElement.insertBefore(listBtn, handleLink.nextSibling);
+  }
+
+  // 3. Profile header UserName
+  const profileUserNames = document.querySelectorAll('[data-testid="UserName"]');
+  for (const userName of profileUserNames) {
+    if (userName.querySelector(".xsw-list-btn")) continue;
+    const screenName = extractHandleFromPath();
+    if (!screenName) continue;
+    if (runtimeState.myHandle && screenName.toLowerCase() === runtimeState.myHandle) continue;
+
+    const handleSpan = [...userName.querySelectorAll("span")].find((s) => textOf(s).toLowerCase() === `@${screenName}`);
+    if (!handleSpan || !handleSpan.parentElement) continue;
+    const listBtn = createListButton(screenName);
+    handleSpan.parentElement.insertBefore(listBtn, handleSpan.nextSibling);
   }
 }
 

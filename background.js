@@ -1,10 +1,17 @@
 const authState = {
   authToken: "",
   csrfToken: "",
-  capturedAt: 0
+  capturedAt: 0,
+  graphqlQueries: {}
 };
 
 function captureHeaders(details) {
+  const url = String(details?.url || "");
+  const gqlMatch = url.match(/\/i\/api\/graphql\/([^/]+)\/([^/?]+)/);
+  if (gqlMatch) {
+    authState.graphqlQueries[gqlMatch[2]] = gqlMatch[1];
+  }
+
   const headers = Array.isArray(details?.requestHeaders) ? details.requestHeaders : [];
   let changed = false;
 
@@ -47,7 +54,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse({
       authToken: authState.authToken ? { value: authState.authToken } : null,
       csrfToken: authState.csrfToken ? { value: authState.csrfToken } : null,
-      capturedAt: authState.capturedAt
+      capturedAt: authState.capturedAt,
+      graphqlQueries: authState.graphqlQueries
     });
     return false;
   }
