@@ -27,7 +27,6 @@ jobs:
 
       - name: Smart bump extension version
         id: bump
-        if: ${{ secrets.CWS_EXTENSION_ID != '' && secrets.CWS_CLIENT_ID != '' && secrets.CWS_CLIENT_SECRET != '' && secrets.CWS_REFRESH_TOKEN != '' }}
         env:
           CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
           CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
@@ -47,13 +46,17 @@ jobs:
           path: dist/xsweep.zip
 
       - name: Upload and publish to Chrome Web Store
-        if: ${{ secrets.CWS_EXTENSION_ID != '' && secrets.CWS_CLIENT_ID != '' && secrets.CWS_CLIENT_SECRET != '' && secrets.CWS_REFRESH_TOKEN != '' }}
         env:
           CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
           CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
           CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
           CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
-        run: ./scripts/publish-cws.sh
+        run: |
+          if [[ -z "${CWS_EXTENSION_ID:-}" || -z "${CWS_CLIENT_ID:-}" || -z "${CWS_CLIENT_SECRET:-}" || -z "${CWS_REFRESH_TOKEN:-}" ]]; then
+            echo "CWS secrets not configured; skipping upload and publish."
+            exit 0
+          fi
+          ./scripts/publish-cws.sh
 
       - name: Commit and push bumped version
         if: ${{ steps.bump.outputs.bumped == 'true' }}
