@@ -1,0 +1,38 @@
+name: Publish to Chrome Web Store
+
+on:
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - "README.md"
+      - "PRIVACY_POLICY.md"
+      - "LICENSE"
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Package extension
+        run: |
+          chmod +x scripts/publish-cws.sh
+          ./scripts/publish-cws.sh --package-only
+
+      - name: Upload zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xsweep-extension
+          path: dist/xsweep.zip
+
+      - name: Upload and publish to Chrome Web Store
+        if: ${{ secrets.CWS_EXTENSION_ID != '' && secrets.CWS_CLIENT_ID != '' && secrets.CWS_CLIENT_SECRET != '' && secrets.CWS_REFRESH_TOKEN != '' }}
+        env:
+          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+        run: ./scripts/publish-cws.sh
