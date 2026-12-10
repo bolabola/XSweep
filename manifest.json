@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "XSweep",
   "version": "1.1.2",
-  "description": "Smart X/Twitter unfollow manager with filters, speed control, and batch actions.",
+  "description": "Clean up your X (Twitter) feed: smart batch unfollow, one-click Lists manager, and instant timeline block with undo.",
   "permissions": ["storage", "webRequest"],
   "host_permissions": [
     "https://x.com/*",

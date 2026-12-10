@@ -1,5 +1,5 @@
 const MY_ACCOUNT_KEY = "my_x_account";
-console.info("[XSweep] content.js 1.1.0 loaded");
+console.info(`[XSweep] content.js ${chrome.runtime.getManifest?.().version || ""} loaded`);
 const UNFOLLOW_KEY = "x_unfollow_settings_v4";
 
 const UNFOLLOW_DEFAULTS = {
@@ -455,7 +455,7 @@ function ensureStyles() {
       --xsw-fg-inverted:var(--x-fg-inverted,#ffffff);
       --xsw-muted:var(--x-fg-secondary,#666666);
       --xsw-brand:var(--x-fg-brand,#1d9bf0);
-      --xsw-btn-primary:var(--x-btn-primary,#141414);
+      --xsw-btn-primary:#141414;
       --xsw-btn-primary-hover:rgba(20,20,20,.84);
       --xsw-border:var(--x-border-divider,rgba(0,0,0,.08));
       --xsw-btn-border:var(--x-border-normal,rgba(0,0,0,.15));
@@ -505,7 +505,7 @@ function ensureStyles() {
       --xsw-fg-inverted:var(--x-fg-inverted,#000000);
       --xsw-muted:var(--x-fg-secondary,#999999);
       --xsw-brand:var(--x-fg-brand,#1d9bf0);
-      --xsw-btn-primary:var(--x-btn-primary,#ffffff);
+      --xsw-btn-primary:#ffffff;
       --xsw-btn-primary-hover:rgba(255,255,255,.86);
       --xsw-border:var(--x-border-divider,rgba(255,255,255,.12));
       --xsw-btn-border:var(--x-border-normal,rgba(255,255,255,.18));
@@ -522,8 +522,8 @@ function ensureStyles() {
 
     .xur-btn{border:none;border-radius:9999px;padding:0 16px;height:32px;font-weight:600;font-size:13px;line-height:1;cursor:pointer;white-space:nowrap;transition:background-color .15s,color .15s,border-color .15s,opacity .15s;font-family:var(--xsw-font,"TwitterChirp",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif);display:inline-flex;align-items:center;justify-content:center;gap:6px;box-sizing:border-box}
     .xur-btn:active:not(:disabled){opacity:.84}
-    .xur-btn-main{color:var(--xsw-fg-inverted,#fff);background:var(--xsw-btn-primary,#141414)}
-    .xur-btn-main:hover:not(:disabled){background:var(--xsw-btn-primary-hover,rgba(20,20,20,.84))}
+    .xur-btn-main,#xcleaner-anchor .xur-btn-main{color:var(--xsw-fg-inverted,#fff);background:var(--xsw-btn-primary,#141414)}
+    .xur-btn-main:hover:not(:disabled),#xcleaner-anchor .xur-btn-main:hover:not(:disabled){background:var(--xsw-btn-primary-hover,rgba(20,20,20,.84))}
     .xur-btn-soft{color:var(--xsw-fg,#000);background:transparent;border:1px solid var(--xsw-btn-border,rgba(0,0,0,.15))}
     .xur-btn-soft:hover:not(:disabled){color:#f4212e;background:rgba(244,33,46,.1);border-color:rgba(244,33,46,.32)}
     .xur-btn-danger{color:#fff;background:#f4212e;font-weight:600;font-size:14px;height:38px;padding:0 20px}
@@ -1370,7 +1370,7 @@ async function openListPopover(screenName, anchorBtn) {
     if (state.loading) {
       bodyHtml = `<div class="xsw-list-pop-msg"><span class="xsw-x-spinner"></span></div>`;
     } else if (!state.lists.length) {
-      bodyHtml = `<div class="xsw-list-pop-msg">${state.error ? escapeHtml(state.error) : "暂无列表"}</div>`;
+      bodyHtml = `<div class="xsw-list-pop-msg">${state.error ? escapeHtml(state.error) : "No lists yet"}</div>`;
     } else {
       bodyHtml = state.lists.map((list) => {
         const checked = state.memberships.has(list.id);
@@ -1383,7 +1383,7 @@ async function openListPopover(screenName, anchorBtn) {
                 <span class="xsw-list-pop-name">${escapeHtml(list.name)}</span>
                 ${list.mode === "private" ? lockSvg : ""}
               </span>
-              <span class="xsw-list-pop-meta">${formatCount(list.member_count)} 位成员</span>
+              <span class="xsw-list-pop-meta">${formatCount(list.member_count)} members</span>
             </span>
             <span class="xsw-list-pop-check${checked ? " checked" : ""}">${checkSvg}</span>
           </button>`;
@@ -1393,12 +1393,12 @@ async function openListPopover(screenName, anchorBtn) {
     popover.innerHTML = `
       <div class="xsw-list-pop-head">
         <div class="xsw-list-pop-titles">
-          <div class="xsw-list-pop-title">从列表中添加/移除</div>
+          <div class="xsw-list-pop-title">Add/remove from Lists</div>
           <div class="xsw-list-pop-handle">@${escapeHtml(screenName)}</div>
         </div>
         <div class="xsw-list-pop-actions">
-          <button type="button" class="xsw-list-pop-icon" data-pop-refresh="1" title="刷新列表">${refreshSvg}</button>
-          <button type="button" class="xsw-list-pop-icon" data-pop-close="1" title="关闭">${closeSvg}</button>
+          <button type="button" class="xsw-list-pop-icon" data-pop-refresh="1" title="Refresh lists">${refreshSvg}</button>
+          <button type="button" class="xsw-list-pop-icon" data-pop-close="1" title="Close">${closeSvg}</button>
         </div>
       </div>
       <div class="xsw-list-pop-body">${bodyHtml}</div>
