@@ -78,3 +78,8 @@ Upload these 4 screenshots in Chrome Web Store Developer Dashboard → **Store L
 2. `store-assets/preview-2-lists.png` — One-Click X Lists Multi-Select Popover
 3. `store-assets/preview-3-block.png` — Instant Timeline Block & 5s Undo Toast
 4. `store-assets/preview-4-themes.png` — Native Light & Dark Mode + 100% Local Privacy
+
+## Promo Tiles (`store-assets/`)
+Upload in Chrome Web Store Developer Dashboard → **Store Listing** → **Promo tiles**:
+- **Small promo tile (440×280)**: `store-assets/promo-small-440x280.png`
+- **Marquee promo tile (1400×560)**: `store-assets/promo-marquee-1400x560.png`
