@@ -544,6 +544,12 @@ function ensureStyles() {
     :is([data-testid="tweet"],article):hover .xsw-block-btn,:is([data-testid="tweet"],article) .xsw-block-btn:focus{display:inline-flex}
     :is([data-testid="tweet"],article,[data-testid="UserCell"]):hover .xsw-list-btn,:is([data-testid="tweet"],article,[data-testid="UserCell"]) .xsw-list-btn:focus,:is([data-testid="tweet"],article,[data-testid="UserCell"]) .xsw-list-btn.xsw-active,[data-testid="UserName"] .xsw-list-btn,.xsw-profile-list-btn{display:inline-flex}
 
+    .xsw-views-wrap{display:flex;align-items:center;flex:1 1 0%;min-width:0}
+    .xsw-views-btn{display:inline-flex;align-items:center;height:36px;padding:0 10px;border:none;border-radius:9999px;background:transparent;color:var(--x-fg-secondary,var(--xsw-muted,#71767b));font-family:var(--xsw-font,"TwitterChirp",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif);font-size:13px;line-height:16px;font-weight:400;cursor:pointer;white-space:nowrap;user-select:none;transition:color .15s,background-color .15s;box-sizing:border-box}
+    .xsw-views-btn:hover{color:var(--x-fg-brand,#1d9bf0);background:rgba(29,155,240,.1)}
+    .xsw-views-btn svg{width:18.75px;height:18.75px;fill:currentColor;flex-shrink:0;display:block}
+    .xsw-views-count{padding-inline-start:4px;font-variant-numeric:tabular-nums;line-height:16px}
+
     .xsw-list-popover{
       position:fixed;z-index:2147483647;width:304px;max-height:384px;display:flex;flex-direction:column;
       border-radius:16px;background:var(--xsw-bg);color:var(--xsw-fg);
@@ -1156,6 +1162,8 @@ function ensureAnchor() {
   });
 }
 
+let lastSeenPathname = "";
+
 async function refreshContext() {
   runtimeState.currentHandle = extractHandleFromPath();
   await ensureMyHandle();
@@ -1163,6 +1171,10 @@ async function refreshContext() {
     await requestAuthHeaders().catch(() => false);
   }
   ensureAnchor();
+  if (window.location.pathname !== lastSeenPathname) {
+    lastSeenPathname = window.location.pathname;
+    scheduleTimelineScan();
+  }
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1306,6 +1318,9 @@ function syncThemeClasses() {
   if (activeListPopover?.el) activeListPopover.el.className = `xsw-list-popover ${themeClass}`;
   const toastStack = document.querySelector(".xsw-toast-stack");
   if (toastStack) toastStack.className = `xsw-toast-stack ${themeClass}`;
+  document.querySelectorAll(".xsw-views-wrap").forEach((el) => {
+    el.className = `min-w-0 flex-1 xsw-views-wrap ${themeClass}`;
+  });
 }
 
 function positionListPopover(popover, anchorBtn) {
@@ -1639,7 +1654,400 @@ function injectBlockButtons() {
   }
 }
 
-const timelineObserver = new MutationObserver(() => injectBlockButtons());
+// ─── Timeline View Counts ────────────────────────────
+
+const MAX_VIEWS_CACHE = 6000;
+const STATUS_HREF_RE = /^\/(?:[^/]+\/status|i\/web\/status)\/(\d{5,25})(?:$|[/?#])/;
+const STATUS_SUBPATH_IGNORE_RE = /\/status\/\d+\/(?:photo|video|analytics|quotes|likes|retweets|hidden)/;
+const ARIA_VIEWS_BEFORE_RE = /(\d[\d,.\u00a0\s]*)\s*(?:views?|次观看|次查看|次觀看|次瀏覽|浏览|瀏覽|件の表示|表示|visualizaciones|vues|Mal angezeigt|Aufrufe|visualizações|visualizzazioni|görüntülenme|просмотр(?:ов|а)?)/i;
+const ARIA_VIEWS_AFTER_RE = /조회\s*(\d[\d,.\u00a0\s]*)/i;
+const NATIVE_VIEWS_ARIA_RE = /(?:view\s+post\s+analytics|post\s+analytics|\bviews?\b|查看帖子分析|帖子分析|次观看|次查看|次觀看|次瀏覽|件の表示|조회|visualizaciones|Aufrufe|visualizações|görüntülenme)/i;
+const BAR_CHART_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.75 21V3h2v18h-2zM18 21V8.5h2V21h-2zM4 21l.004-10h2L6 21H4zm9.248 0v-7h2v7h-2z"></path></svg>';
+
+const tweetViewsCache = new Map();
+let cachedViewsLocale = "";
+let cachedCompactFormatter = null;
+let lastViewsProbeAt = 0;
+
+function getViewsLocale() {
+  const raw = String(document.documentElement?.lang || navigator.language || "en").trim();
+  const lower = raw.toLowerCase();
+  if (lower === "zh" || lower.startsWith("zh-cn") || lower.startsWith("zh-hans") || lower.startsWith("zh-sg")) {
+    return "zh-CN";
+  }
+  if (lower.startsWith("zh-tw") || lower.startsWith("zh-hk") || lower.startsWith("zh-mo") || lower.startsWith("zh-hant")) {
+    return "zh-TW";
+  }
+  return raw || "en";
+}
+
+function formatViewsCompact(count) {
+  const n = Number(count);
+  if (!Number.isFinite(n) || n < 0) return "";
+  const locale = getViewsLocale();
+  if (locale !== cachedViewsLocale || !cachedCompactFormatter) {
+    cachedViewsLocale = locale;
+    try {
+      cachedCompactFormatter = new Intl.NumberFormat(locale, {
+        notation: "compact",
+        maximumFractionDigits: 1
+      });
+    } catch {
+      cachedCompactFormatter = new Intl.NumberFormat("en", {
+        notation: "compact",
+        maximumFractionDigits: 1
+      });
+    }
+  }
+  return cachedCompactFormatter.format(n);
+}
+
+function formatViewsLabel(count) {
+  const n = Number(count);
+  const locale = getViewsLocale();
+  let formatted;
+  try {
+    formatted = n.toLocaleString(locale);
+  } catch {
+    formatted = n.toLocaleString();
+  }
+  if (locale === "zh-TW") return `${formatted} 次觀看`;
+  if (locale === "zh-CN") return `${formatted} 次观看`;
+  return `${formatted} ${n === 1 ? "view" : "views"}`;
+}
+
+function setTweetViewCount(id, count) {
+  const key = String(id || "").trim();
+  const num = Number(count);
+  if (!/^\d{5,25}$/.test(key) || !Number.isFinite(num) || num < 0) return false;
+  const intVal = Math.floor(num);
+  if (tweetViewsCache.get(key) === intVal) return false;
+  tweetViewsCache.set(key, intVal);
+  if (tweetViewsCache.size > MAX_VIEWS_CACHE) {
+    let removed = 0;
+    for (const k of tweetViewsCache.keys()) {
+      tweetViewsCache.delete(k);
+      removed += 1;
+      if (removed >= 1000) break;
+    }
+  }
+  return true;
+}
+
+function parseViewsFromAriaLabel(label) {
+  if (!label) return null;
+  const match = label.match(ARIA_VIEWS_BEFORE_RE) || label.match(ARIA_VIEWS_AFTER_RE);
+  if (!match) return null;
+  // Strip thousands separators (spaces, NBSP, commas, or dots followed by 3-digit groups)
+  const digits = match[1].replace(/[\s,\u00a0]/g, "").replace(/\.(?=\d{3}(?!\d))/g, "");
+  if (!/^\d+$/.test(digits)) return null;
+  const n = Number(digits);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function parseStatusIdFromHref(href) {
+  if (!href) return "";
+  let path = String(href).trim();
+  if (path.startsWith("http://") || path.startsWith("https://")) {
+    try {
+      path = new URL(path).pathname;
+    } catch {
+      return "";
+    }
+  }
+  if (STATUS_SUBPATH_IGNORE_RE.test(path)) return "";
+  const match = path.match(STATUS_HREF_RE);
+  return match ? match[1] : "";
+}
+
+function findActionBarAndLikeSlot(article) {
+  const groups = article.querySelectorAll('[role="group"]');
+  for (const group of groups) {
+    const owner = group.closest('article, [data-testid="tweet"]');
+    if (owner && owner !== article) continue;
+    const likeEl =
+      group.querySelector('[data-engagement-action="like"]') ||
+      group.querySelector('[data-testid="like"], [data-testid="unlike"]') ||
+      group.querySelector('svg use[href="#icon-heart"], svg use[href="#icon-heart-filled"], svg use[xlink\\:href="#icon-heart"], svg use[xlink\\:href="#icon-heart-filled"]')?.closest("button");
+    if (!likeEl) continue;
+
+    let likeSlot = likeEl;
+    while (likeSlot && likeSlot.parentElement !== group) {
+      likeSlot = likeSlot.parentElement;
+    }
+    if (likeSlot && likeSlot.parentElement === group) {
+      return { actionGroup: group, likeSlot };
+    }
+  }
+  return null;
+}
+
+function extractTweetIdFromArticle(article, actionGroup) {
+  // 1. New x-web header timestamp link inside first .x-middot-group (always main tweet, never quote)
+  const headerGroups = article.querySelectorAll(".x-middot-group");
+  for (const headerGroup of headerGroups) {
+    const owner = headerGroup.closest('article, [data-testid="tweet"]');
+    if (owner && owner !== article) continue;
+    const statusLinks = headerGroup.querySelectorAll('a[href*="/status/"]');
+    for (const link of statusLinks) {
+      const id = parseStatusIdFromHref(link.getAttribute("href"));
+      if (id) return id;
+    }
+  }
+
+  // 2. Legacy X timestamp link (<a href="/user/status/id"><time>...</time></a>)
+  const times = article.querySelectorAll("time");
+  for (const timeEl of times) {
+    const owner = timeEl.closest('article, [data-testid="tweet"]');
+    if (owner && owner !== article) continue;
+    const link = timeEl.closest('a[href*="/status/"]');
+    if (!link) continue;
+    const quoteAncestor = link.closest('[data-testid="quoteTweet"]');
+    if (quoteAncestor && article.contains(quoteAncestor)) continue;
+    const id = parseStatusIdFromHref(link.getAttribute("href"));
+    if (id) return id;
+  }
+
+  // 3. New x-web card wrapper [data-href*="/status/"] that wraps the action bar (never a quote card)
+  const ancestorCard = article.closest('[data-href*="/status/"]');
+  if (ancestorCard) {
+    const id = parseStatusIdFromHref(ancestorCard.getAttribute("data-href"));
+    if (id) return id;
+  }
+  if (actionGroup) {
+    let cur = actionGroup.parentElement;
+    while (cur && article.contains(cur)) {
+      const dataHref = cur.getAttribute("data-href");
+      if (dataHref && dataHref.includes("/status/")) {
+        const id = parseStatusIdFromHref(dataHref);
+        if (id) return id;
+      }
+      cur = cur.parentElement;
+    }
+  }
+
+  // 4. Fallback: first non-quoted status link in the article
+  const allLinks = article.querySelectorAll('a[href*="/status/"]');
+  for (const link of allLinks) {
+    const owner = link.closest('article, [data-testid="tweet"]');
+    if (owner && owner !== article) continue;
+    const quoteAncestor = link.closest('[data-testid="quoteTweet"]');
+    if (quoteAncestor && article.contains(quoteAncestor)) continue;
+    const nestedCard = link.closest('[data-href*="/status/"]');
+    if (nestedCard && article.contains(nestedCard) && actionGroup && !nestedCard.contains(actionGroup)) {
+      continue;
+    }
+    const id = parseStatusIdFromHref(link.getAttribute("href"));
+    if (id) return id;
+  }
+
+  return "";
+}
+
+function hasNativeViewsButton(actionGroup) {
+  const analyticsLink = actionGroup.querySelector('a[href$="/analytics"]');
+  if (analyticsLink && !analyticsLink.closest(".xsw-views-wrap") && !analyticsLink.hidden && analyticsLink.style.display !== "none") {
+    return true;
+  }
+
+  const barChartUses = actionGroup.querySelectorAll('svg use[href="#icon-bar-chart"], svg use[xlink\\:href="#icon-bar-chart"]');
+  for (const useEl of barChartUses) {
+    if (useEl.closest(".xsw-views-wrap")) continue;
+    const host = useEl.closest("button, a, [data-engagement-action]");
+    if (!host || (!host.hidden && host.style.display !== "none")) {
+      return true;
+    }
+  }
+
+  const controls = actionGroup.querySelectorAll("button, a");
+  for (const ctrl of controls) {
+    if (ctrl.closest(".xsw-views-wrap")) continue;
+    if (ctrl.hidden || ctrl.style.display === "none") continue;
+    const action = ctrl.getAttribute("data-engagement-action") || ctrl.closest("[data-engagement-action]")?.getAttribute("data-engagement-action") || "";
+    if (action === "reply" || action === "retweet" || action === "like" || action === "bookmark" || action === "share") {
+      continue;
+    }
+    const label = ctrl.getAttribute("aria-label") || "";
+    if (label && NATIVE_VIEWS_ARIA_RE.test(label)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isFocalStatusTweet(article, tweetId, actionGroup) {
+  const pageStatusId = parseStatusIdFromHref(window.location.pathname);
+  if (!pageStatusId || !tweetId || tweetId !== pageStatusId) return false;
+
+  // New x-web focal tweet renders timestamp + views link with aria-current="page" above the action bar
+  if (article.querySelector(`a[aria-current="page"][href*="/status/${tweetId}"]`)) {
+    return true;
+  }
+  // Legacy focal tweet renders a dedicated analytics link outside the action bar
+  const analyticsOutside = article.querySelector('a[href$="/analytics"]');
+  if (analyticsOutside && !actionGroup.contains(analyticsOutside)) {
+    return true;
+  }
+  // New x-web focal tweet action bar omits the "-counts" id and shows bookmark counts inline
+  if (!String(actionGroup.id || "").endsWith("-counts") && article.querySelector('[data-engagement-action="bookmark"] .x-animated-count-visual')) {
+    return true;
+  }
+  return false;
+}
+
+function createViewsSlot(tweetId, count, themeClass) {
+  const wrap = document.createElement("div");
+  wrap.className = `min-w-0 flex-1 xsw-views-wrap ${themeClass}`;
+  wrap.dataset.xswViews = "1";
+  wrap.dataset.xswTweetId = tweetId;
+  wrap.dataset.xswCount = String(count);
+
+  const label = formatViewsLabel(count);
+  const btn = document.createElement("span");
+  btn.className = "xsw-views-btn";
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  btn.innerHTML = `${BAR_CHART_SVG}<span class="xsw-views-count" dir="ltr">${escapeHtml(formatViewsCompact(count))}</span>`;
+
+  wrap.appendChild(btn);
+  return wrap;
+}
+
+function updateViewsSlot(wrap, tweetId, count, themeClass) {
+  const expectedClass = `min-w-0 flex-1 xsw-views-wrap ${themeClass}`;
+  if (wrap.className !== expectedClass) {
+    wrap.className = expectedClass;
+  }
+  if (wrap.dataset.xswTweetId === tweetId && wrap.dataset.xswCount === String(count)) {
+    return;
+  }
+  wrap.dataset.xswTweetId = tweetId;
+  wrap.dataset.xswCount = String(count);
+  const label = formatViewsLabel(count);
+  const btn = wrap.querySelector(".xsw-views-btn");
+  if (btn) {
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+  }
+  const countEl = wrap.querySelector(".xsw-views-count");
+  if (countEl) {
+    countEl.textContent = formatViewsCompact(count);
+  }
+}
+
+function requestViewsSnapshot() {
+  try {
+    window.postMessage({ type: "XSWEEP_VIEWS_REQUEST_SNAPSHOT" }, window.location.origin);
+  } catch {
+    // Ignore
+  }
+}
+
+function requestViewsProbe() {
+  const now = Date.now();
+  if (now - lastViewsProbeAt < 600) return;
+  lastViewsProbeAt = now;
+  try {
+    window.postMessage({ type: "XSWEEP_VIEWS_PROBE_DOM" }, window.location.origin);
+  } catch {
+    // Ignore
+  }
+}
+
+function injectViewCounts() {
+  ensureStyles();
+  const candidates = document.querySelectorAll('article, [data-testid="tweet"]');
+  if (!candidates.length) return;
+
+  const seen = new Set();
+  const seenGroups = new Set();
+  const themeClass = detectXTheme();
+  let missingCountFound = false;
+
+  for (const node of candidates) {
+    if (seen.has(node)) continue;
+    seen.add(node);
+
+    const found = findActionBarAndLikeSlot(node);
+    if (!found) continue;
+    const { actionGroup, likeSlot } = found;
+    if (seenGroups.has(actionGroup)) continue;
+    seenGroups.add(actionGroup);
+    const existing = actionGroup.querySelector(":scope > .xsw-views-wrap");
+
+    const tweetId = extractTweetIdFromArticle(node, actionGroup);
+    if (!tweetId) {
+      if (existing) existing.remove();
+      continue;
+    }
+
+    if (hasNativeViewsButton(actionGroup) || isFocalStatusTweet(node, tweetId, actionGroup)) {
+      if (existing) existing.remove();
+      continue;
+    }
+
+    let count = tweetViewsCache.get(tweetId);
+    if (count === undefined) {
+      const ariaCount = parseViewsFromAriaLabel(actionGroup.getAttribute("aria-label"));
+      if (ariaCount !== null) {
+        setTweetViewCount(tweetId, ariaCount);
+        count = ariaCount;
+      }
+    }
+
+    if (count === undefined) {
+      if (existing && existing.dataset.xswTweetId !== tweetId) {
+        existing.remove();
+      }
+      missingCountFound = true;
+      continue;
+    }
+
+    if (existing) {
+      updateViewsSlot(existing, tweetId, count, themeClass);
+      if (existing.previousElementSibling !== likeSlot) {
+        actionGroup.insertBefore(existing, likeSlot.nextSibling);
+      }
+    } else {
+      const slot = createViewsSlot(tweetId, count, themeClass);
+      actionGroup.insertBefore(slot, likeSlot.nextSibling);
+    }
+  }
+
+  if (missingCountFound) {
+    requestViewsProbe();
+  }
+}
+
+window.addEventListener("message", (event) => {
+  if (event.source !== window || event.origin !== window.location.origin) return;
+  if (event.data?.type !== "XSWEEP_VIEWS_DATA") return;
+  const views = event.data.views;
+  if (!views || typeof views !== "object") return;
+
+  let changed = false;
+  for (const [id, count] of Object.entries(views)) {
+    if (setTweetViewCount(id, count)) {
+      changed = true;
+    }
+  }
+  if (changed) {
+    scheduleTimelineScan();
+  }
+});
+
+let timelineScanRaf = 0;
+function scheduleTimelineScan() {
+  if (timelineScanRaf) return;
+  timelineScanRaf = requestAnimationFrame(() => {
+    timelineScanRaf = 0;
+    injectBlockButtons();
+    injectViewCounts();
+  });
+}
+
+const timelineObserver = new MutationObserver(() => scheduleTimelineScan());
 const themeObserver = new MutationObserver(() => syncThemeClasses());
 function startTimelineObserver() {
   if (document.documentElement) {
@@ -1647,13 +2055,17 @@ function startTimelineObserver() {
   }
   if (document.body) {
     timelineObserver.observe(document.body, { childList: true, subtree: true });
+    scheduleTimelineScan();
   } else {
     document.addEventListener("DOMContentLoaded", () => {
       timelineObserver.observe(document.body, { childList: true, subtree: true });
+      requestViewsSnapshot();
+      scheduleTimelineScan();
     });
   }
 }
 startTimelineObserver();
+requestViewsSnapshot();
 
 // ─── Init ────────────────────────────────────────────
 

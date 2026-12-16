@@ -10,7 +10,7 @@ mkdir -p "${DIST_DIR}"
 rm -f "${ZIP_PATH}"
 
 cd "${ROOT_DIR}"
-zip -r "${ZIP_PATH}" manifest.json background.js content.js icons/ -x "*.DS_Store"
+zip -r "${ZIP_PATH}" manifest.json background.js content.js views-interceptor.js icons/ -x "*.DS_Store"
 echo "Packaged extension to ${ZIP_PATH}"
 
 if [[ "${PACKAGE_ONLY}" == "--package-only" ]]; then

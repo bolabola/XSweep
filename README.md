@@ -19,7 +19,11 @@
 - **Hover-Reveal Block Button**: A subtle block button appears next to tweet authors only when you hover, keeping your timeline clutter-free (automatically skips promoted ads and your own account).
 - **5-Second Stacking Undo Toasts**: Blocked tweets smoothly collapse out of view while a floating monochrome toast gives you 5 seconds to click **Undo**, unblocking the user and restoring the tweet in place.
 
-### 4. Built for the New X UI & 100% Private
+### 4. Restore Timeline View Counts
+- **Views Right Next to Like**: Automatically restores post view counts directly beside the Like button on Home, Profile, Search, List, and Reply feeds after X's redesign — no need to click into each post.
+- **Zero Extra Requests**: Passively reads view counts already delivered in your active X feed with native compact formatting (e.g., `1.5万` / `15.2K`) and exact full-count hover tooltips.
+
+### 5. Built for the New X UI & 100% Private
 - **Native X Design**: Automatically adapts to X's Light and Dark themes (`data-theme` + live CSS tokens) with high-contrast monochrome pills, hairline borders, and squircle cards.
 - **Privacy-First**: Zero external servers, zero analytics, zero tracking. Everything runs locally using your active X browser session.
 

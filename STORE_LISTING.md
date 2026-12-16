@@ -9,11 +9,11 @@
 *(or keep short: `XSweep`)*
 
 ## Short Description (Summary, max 132 chars)
-**English (116 chars):**
-> Clean up your X (Twitter) feed: smart batch unfollow, one-click Lists manager, and instant timeline block with undo.
+**English (126 chars):**
+> Upgrade your X (Twitter) feed: restore timeline view counts, smart batch unfollow, one-click Lists manager, and instant block.
 
-**中文（58 字）：**
-> 专为新版 X (Twitter) 打造的清理与整理工具：智能批量取关、一键列表分类、时间线秒拉黑与撤销，纯本地运行更安全。
+**中文（66 字）：**
+> 专为新版 X (Twitter) 打造的增强与清理工具：时间线恢复显示帖子浏览数、智能批量取关、一键列表分类、秒拉黑与撤销，纯本地运行更安全。
 
 ---
 
@@ -38,6 +38,11 @@ Cut through timeline noise in a single click:
 - A clean, hover-only block icon appears next to tweet authors (skipping promoted ads and your own posts).
 - Blocked tweets fade away smoothly with a 5-second **Undo** toast that unblocks the user and restores the tweet in place.
 - Rapidly block multiple accounts — each toast stacks independently with its own Undo timer.
+
+### Restore Timeline View Counts
+See post reach at a glance again after X's redesign:
+- Displays each post's view count right next to the Like button across your timeline, search, profiles, lists, and replies.
+- Matches X's native compact number formatting with exact full counts on hover, without sending extra network requests.
 
 ### Native X Design & Privacy-First
 - **Matches the New X UI**: Pure neutral Light and Dark modes that automatically follow your X theme.
@@ -65,6 +70,11 @@ Cut through timeline noise in a single click:
 高效屏蔽干扰信息，告别繁琐的二级菜单：
 - 悬停推文时在作者旁显示极简屏蔽图标（自动跳过广告推文与本人账号）。
 - 点击即刻拉黑并平滑折叠推文，同时弹出支持堆叠的 5 秒撤销提示（Undo），误点可一键解除拉黑并原地恢复推文。
+
+### 时间线恢复显示帖子浏览数
+针对新版 X 时间线隐藏浏览数的改版，重新直观掌握帖子热度：
+- 在主页、搜索、个人主页、列表和回复流中，每条帖子的点赞按钮旁边直接显示浏览数，无需点进帖子查看。
+- 自动适配 X 原生缩写格式（如 `1.5万` / `15.2K`），悬停即可查看精确数字，不产生额外网络请求。
 
 ### 原生适配新版 X · 隐私优先
 - **原生视觉融合**：自动同步新版 X 浅色 / 深色主题与高对比极简风格，无违和感。
