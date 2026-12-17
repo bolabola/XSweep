@@ -1173,7 +1173,9 @@ async function refreshContext() {
   ensureAnchor();
   if (window.location.pathname !== lastSeenPathname) {
     lastSeenPathname = window.location.pathname;
+    requestViewsSnapshot();
     scheduleTimelineScan();
+    setTimeout(scheduleTimelineScan, 450);
   }
 }
 
@@ -1659,8 +1661,8 @@ function injectBlockButtons() {
 const MAX_VIEWS_CACHE = 6000;
 const STATUS_HREF_RE = /^\/(?:[^/]+\/status|i\/web\/status)\/(\d{5,25})(?:$|[/?#])/;
 const STATUS_SUBPATH_IGNORE_RE = /\/status\/\d+\/(?:photo|video|analytics|quotes|likes|retweets|hidden)/;
-const ARIA_VIEWS_BEFORE_RE = /(\d[\d,.\u00a0\s]*)\s*(?:views?|次观看|次查看|次觀看|次瀏覽|浏览|瀏覽|件の表示|表示|visualizaciones|vues|Mal angezeigt|Aufrufe|visualizações|visualizzazioni|görüntülenme|просмотр(?:ов|а)?)/i;
-const ARIA_VIEWS_AFTER_RE = /조회\s*(\d[\d,.\u00a0\s]*)/i;
+const ARIA_VIEWS_BEFORE_RE = /(\d[\d,.\u00a0\s]*)\s*([kKmMbB]|万|萬|亿|億|千)?\s*(?:views?|次观看|次查看|次觀看|次瀏覽|浏览|瀏覽|件の表示|表示|visualizaciones|vues|Mal angezeigt|Aufrufe|visualizações|visualizzazioni|görüntülenme|просмотр(?:ов|а)?)/i;
+const ARIA_VIEWS_AFTER_RE = /조회\s*(\d[\d,.\u00a0\s]*)\s*([kKmMbB]|만|억|천)?/i;
 const NATIVE_VIEWS_ARIA_RE = /(?:view\s+post\s+analytics|post\s+analytics|\bviews?\b|查看帖子分析|帖子分析|次观看|次查看|次觀看|次瀏覽|件の表示|조회|visualizaciones|Aufrufe|visualizações|görüntülenme)/i;
 const BAR_CHART_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.75 21V3h2v18h-2zM18 21V8.5h2V21h-2zM4 21l.004-10h2L6 21H4zm9.248 0v-7h2v7h-2z"></path></svg>';
 
@@ -1738,6 +1740,28 @@ function parseViewsFromAriaLabel(label) {
   if (!label) return null;
   const match = label.match(ARIA_VIEWS_BEFORE_RE) || label.match(ARIA_VIEWS_AFTER_RE);
   if (!match) return null;
+  const suffix = String(match[2] || "").trim().toLowerCase();
+  const multipliers = {
+    k: 1e3,
+    m: 1e6,
+    b: 1e9,
+    千: 1e3,
+    천: 1e3,
+    万: 1e4,
+    萬: 1e4,
+    만: 1e4,
+    亿: 1e8,
+    億: 1e8,
+    억: 1e8
+  };
+  const mult = multipliers[suffix] || 1;
+  if (mult > 1) {
+    const cleaned = match[1].replace(/[\s,\u00a0]/g, "");
+    const num = Number(cleaned);
+    if (!Number.isFinite(num) || num < 0) return null;
+    const scaled = Math.round(num * mult);
+    return Number.isSafeInteger(scaled) ? scaled : null;
+  }
   // Strip thousands separators (spaces, NBSP, commas, or dots followed by 3-digit groups)
   const digits = match[1].replace(/[\s,\u00a0]/g, "").replace(/\.(?=\d{3}(?!\d))/g, "");
   if (!/^\d+$/.test(digits)) return null;
@@ -1844,17 +1868,30 @@ function extractTweetIdFromArticle(article, actionGroup) {
   return "";
 }
 
+function isElementActuallyVisible(el) {
+  if (!el || !el.isConnected) return false;
+  if (el.hidden || el.style.display === "none" || el.style.visibility === "hidden") return false;
+  try {
+    const style = getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  } catch {
+    return true;
+  }
+}
+
 function hasNativeViewsButton(actionGroup) {
   const analyticsLink = actionGroup.querySelector('a[href$="/analytics"]');
-  if (analyticsLink && !analyticsLink.closest(".xsw-views-wrap") && !analyticsLink.hidden && analyticsLink.style.display !== "none") {
+  if (analyticsLink && !analyticsLink.closest(".xsw-views-wrap") && isElementActuallyVisible(analyticsLink)) {
     return true;
   }
 
   const barChartUses = actionGroup.querySelectorAll('svg use[href="#icon-bar-chart"], svg use[xlink\\:href="#icon-bar-chart"]');
   for (const useEl of barChartUses) {
     if (useEl.closest(".xsw-views-wrap")) continue;
-    const host = useEl.closest("button, a, [data-engagement-action]");
-    if (!host || (!host.hidden && host.style.display !== "none")) {
+    const host = useEl.closest("button, a, [data-engagement-action]") || useEl.closest("svg");
+    if (isElementActuallyVisible(host)) {
       return true;
     }
   }
@@ -1862,7 +1899,7 @@ function hasNativeViewsButton(actionGroup) {
   const controls = actionGroup.querySelectorAll("button, a");
   for (const ctrl of controls) {
     if (ctrl.closest(".xsw-views-wrap")) continue;
-    if (ctrl.hidden || ctrl.style.display === "none") continue;
+    if (!isElementActuallyVisible(ctrl)) continue;
     const action = ctrl.getAttribute("data-engagement-action") || ctrl.closest("[data-engagement-action]")?.getAttribute("data-engagement-action") || "";
     if (action === "reply" || action === "retweet" || action === "like" || action === "bookmark" || action === "share") {
       continue;
@@ -1944,12 +1981,18 @@ function requestViewsSnapshot() {
   }
 }
 
-function requestViewsProbe() {
+function requestViewsProbe(missingIds) {
   const now = Date.now();
   if (now - lastViewsProbeAt < 600) return;
   lastViewsProbeAt = now;
   try {
-    window.postMessage({ type: "XSWEEP_VIEWS_PROBE_DOM" }, window.location.origin);
+    window.postMessage(
+      {
+        type: "XSWEEP_VIEWS_PROBE_DOM",
+        missingIds: Array.isArray(missingIds) ? missingIds.slice(0, 40) : []
+      },
+      window.location.origin
+    );
   } catch {
     // Ignore
   }
@@ -1957,13 +2000,13 @@ function requestViewsProbe() {
 
 function injectViewCounts() {
   ensureStyles();
-  const candidates = document.querySelectorAll('article, [data-testid="tweet"]');
+  const candidates = document.querySelectorAll('article, [data-testid="tweet"], div[role="article"]');
   if (!candidates.length) return;
 
   const seen = new Set();
   const seenGroups = new Set();
   const themeClass = detectXTheme();
-  let missingCountFound = false;
+  const missingIds = [];
 
   for (const node of candidates) {
     if (seen.has(node)) continue;
@@ -2000,7 +2043,7 @@ function injectViewCounts() {
       if (existing && existing.dataset.xswTweetId !== tweetId) {
         existing.remove();
       }
-      missingCountFound = true;
+      missingIds.push(tweetId);
       continue;
     }
 
@@ -2015,8 +2058,8 @@ function injectViewCounts() {
     }
   }
 
-  if (missingCountFound) {
-    requestViewsProbe();
+  if (missingIds.length) {
+    requestViewsProbe(missingIds);
   }
 }
 
@@ -2042,8 +2085,16 @@ function scheduleTimelineScan() {
   if (timelineScanRaf) return;
   timelineScanRaf = requestAnimationFrame(() => {
     timelineScanRaf = 0;
-    injectBlockButtons();
-    injectViewCounts();
+    try {
+      injectBlockButtons();
+    } catch {
+      // Never let block/list injection block view count rendering
+    }
+    try {
+      injectViewCounts();
+    } catch {
+      // Ignore transient DOM errors during React hydration
+    }
   });
 }
 

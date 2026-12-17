@@ -92,6 +92,10 @@
       obj.restId,
       obj.tweet_id,
       obj.tweetId,
+      obj.post_id,
+      obj.postId,
+      obj.status_id,
+      obj.statusId,
       obj.id_str,
       obj.idStr,
       obj.legacy?.id_str,
@@ -104,6 +108,21 @@
         if (ID_RE.test(s)) return s;
       }
     }
+    // Fallback to obj.id for normalized x-web tweet objects (skip User / Media objects)
+    if (
+      obj.id !== undefined &&
+      obj.id !== null &&
+      obj.__typename !== "User" &&
+      !obj.screen_name &&
+      !obj.screenName &&
+      !obj.media_key &&
+      !obj.mediaKey &&
+      !obj.video_info &&
+      !obj.videoInfo
+    ) {
+      const s = String(obj.id).trim();
+      if (ID_RE.test(s)) return s;
+    }
     return null;
   }
 
@@ -113,17 +132,42 @@
       obj.views?.count,
       obj.ext_views?.count,
       obj.extViews?.count,
+      obj.view_count_info?.count,
+      obj.viewCountInfo?.count,
+      obj.views_info?.count,
+      obj.viewsInfo?.count,
       obj.legacy?.views?.count,
       obj.legacy?.ext_views?.count,
+      obj.legacy?.view_count_info?.count,
+      obj.legacy?.viewCountInfo?.count,
+      typeof obj.views === "number" || typeof obj.views === "string" ? obj.views : null,
+      typeof obj.legacy?.views === "number" || typeof obj.legacy?.views === "string" ? obj.legacy.views : null,
       obj.views_count,
       obj.viewsCount,
       obj.view_count,
       obj.viewCount,
+      obj.legacy?.views_count,
+      obj.legacy?.view_count,
       obj.impression_count,
       obj.impressionCount,
       obj.public_metrics?.impression_count,
+      obj.metrics?.views?.count,
       obj.metrics?.views,
-      obj.metrics?.viewCount
+      obj.metrics?.viewCount,
+      obj.metrics?.viewsCount,
+      obj.metrics?.impression_count,
+      obj.metrics?.impressions,
+      obj.counts?.views,
+      obj.counts?.viewCount,
+      obj.counts?.viewsCount,
+      obj.engagement?.views,
+      obj.engagement?.viewCount,
+      obj.engagement?.viewsCount,
+      obj.analytics?.views,
+      obj.analytics?.impressions,
+      obj.analytics?.impressionCount,
+      obj.stats?.views,
+      obj.stats?.viewCount
     ];
     for (const candidate of candidates) {
       const n = parseNonNegativeInt(candidate);
@@ -132,7 +176,7 @@
     return null;
   }
 
-  function extractViewsFromObject(root, maxNodes = 60000) {
+  function extractViewsFromObject(root, maxNodes = 200000) {
     if (!root || typeof root !== "object") return;
     const visited = new WeakSet();
     const stack = [root];
@@ -164,7 +208,11 @@
       const rtRaw =
         node.legacy?.retweeted_status_result?.result ||
         node.retweeted_status_result?.result ||
-        node.retweetedStatusResult?.result;
+        node.retweetedStatusResult?.result ||
+        node.reposted_post ||
+        node.repostedPost ||
+        node.retweeted_tweet ||
+        node.retweetedTweet;
       if (rtRaw && typeof rtRaw === "object") {
         const orig = rtRaw.tweet && typeof rtRaw.tweet === "object" ? rtRaw.tweet : rtRaw;
         const origId = getDirectTweetId(orig);
@@ -177,20 +225,27 @@
         }
       }
 
-      // Handle TweetWithVisibilityResults wrapper
-      if (node.tweet && typeof node.tweet === "object") {
-        const innerId = getDirectTweetId(node.tweet);
-        const innerCount = getDirectViewCount(node.tweet);
-        if (innerId && innerCount !== null) {
-          recordView(innerId, innerCount);
+      // Handle TweetWithVisibilityResults / post wrapper
+      for (const wrapperKey of ["tweet", "post", "result"]) {
+        const inner = node[wrapperKey];
+        if (inner && typeof inner === "object") {
+          const innerId = getDirectTweetId(inner);
+          const innerCount = getDirectViewCount(inner);
+          if (innerId && innerCount !== null) {
+            recordView(innerId, innerCount);
+          } else if (innerId && count !== null) {
+            recordView(innerId, count);
+          } else if (id && innerCount !== null) {
+            recordView(id, innerCount);
+          }
         }
       }
 
       const keys = Object.keys(node);
       for (let i = keys.length - 1; i >= 0; i -= 1) {
         const key = keys[i];
-        // Skip huge irrelevant subtrees if present
-        if (key === "user_results" && steps > 40000) continue;
+        // Skip huge irrelevant subtrees if we are deep in a massive payload
+        if (key === "user_results" && steps > 120000) continue;
         let val;
         try {
           val = node[key];
@@ -204,6 +259,93 @@
     }
   }
 
+  function decodeInlineFlightText(raw) {
+    let text = raw;
+    if (!text.includes('\\"')) return text;
+
+    // Decode Next.js / React Flight inline script string chunks like self.__next_f.push([1,"..."])
+    const decodedChunks = [];
+    const pushRe = /\.push\(\[\s*\d+\s*,\s*"((?:[^"\\]|\\.)*)"\s*\]\)/g;
+    let match;
+    while ((match = pushRe.exec(text)) !== null) {
+      try {
+        decodedChunks.push(JSON.parse(`"${match[1]}"`));
+      } catch {
+        // Ignore malformed string literal
+      }
+    }
+    if (decodedChunks.length) {
+      return decodedChunks.join("\n");
+    }
+
+    // Fallback unescape for other inline hydration scripts
+    return text.replace(/\\n/g, "\n").replace(/\\"/g, '"');
+  }
+
+  function tryParseFlightLine(line) {
+    if (!line || line.length < 16) return false;
+    const trimmed = line.trim();
+    if (!trimmed) return false;
+
+    const candidates = [];
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      candidates.push(trimmed);
+    } else {
+      // React Flight row format: `<hexId>:<json>` (e.g. `1a:{"..."}` or `1a:["$",...]`)
+      const colonIdx = trimmed.indexOf(":");
+      if (colonIdx > 0 && colonIdx <= 12) {
+        let rest = trimmed.slice(colonIdx + 1).trim();
+        // Strip optional Flight type tag prefix before JSON (e.g. `I[...]`, `E{...}`)
+        if (rest && !rest.startsWith("{") && !rest.startsWith("[") && rest.length > 2) {
+          const second = rest[1];
+          if (second === "{" || second === "[") {
+            rest = rest.slice(1);
+          }
+        }
+        if (rest.startsWith("{") || rest.startsWith("[")) {
+          candidates.push(rest);
+        }
+      }
+      // Generic fallback: earliest `{` or `[`
+      const braceIdx = trimmed.indexOf("{");
+      const bracketIdx = trimmed.indexOf("[");
+      let startIdx = -1;
+      if (braceIdx !== -1 && bracketIdx !== -1) {
+        startIdx = Math.min(braceIdx, bracketIdx);
+      } else {
+        startIdx = braceIdx !== -1 ? braceIdx : bracketIdx;
+      }
+      if (startIdx > 0) {
+        candidates.push(trimmed.slice(startIdx).replace(/;+\s*$/, ""));
+      }
+    }
+
+    for (const candidate of candidates) {
+      try {
+        const parsed = JSON.parse(candidate);
+        if (parsed && typeof parsed === "object") {
+          extractViewsFromObject(parsed);
+          return true;
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+    return false;
+  }
+
+  function isLikelyUserIdContext(slice, idIndex) {
+    const before = slice.slice(Math.max(0, idIndex - 180), idIndex);
+    const lastUserType = before.lastIndexOf('"__typename":"User"');
+    const lastUserTypeSpaced = before.lastIndexOf('"__typename": "User"');
+    const lastUser = Math.max(lastUserType, lastUserTypeSpaced);
+    if (lastUser === -1) return false;
+    const lastTweetType = before.lastIndexOf('"__typename":"Tweet"');
+    const lastTweetTypeSpaced = before.lastIndexOf('"__typename": "Tweet"');
+    const lastTweet = Math.max(lastTweetType, lastTweetTypeSpaced);
+    return lastUser > lastTweet;
+  }
+
   function extractViewsFromFlightText(text) {
     if (!text || text.length < 20) return;
     const hasMarker =
@@ -211,68 +353,119 @@
       text.includes("viewCount") ||
       text.includes("viewsCount") ||
       text.includes("view_count") ||
-      text.includes("ext_views");
+      text.includes("ext_views") ||
+      text.includes("extViews") ||
+      text.includes("impression_count") ||
+      text.includes("impressionCount");
     if (!hasMarker) return;
 
-    // Normalize escaped quotes from Next.js/RSC inline script payloads when present
-    const normalized = text.includes('\\"') ? text.replace(/\\"/g, '"') : text;
+    const normalized = decodeInlineFlightText(text);
 
-    // 1. Try NDJSON / line-framed JSON chunks (e.g. React Flight rows like `1a:{...}`)
+    // 1. Try line-by-line JSON / React Flight row parsing (works for both single-line and multi-line)
     const lines = normalized.split("\n");
-    if (lines.length > 1 && lines.length < 4000) {
+    let unparsedLines = [];
+    if (lines.length < 8000) {
       for (const line of lines) {
         if (
           !line.includes("views") &&
           !line.includes("viewCount") &&
           !line.includes("viewsCount") &&
-          !line.includes("view_count")
+          !line.includes("view_count") &&
+          !line.includes("ext_views") &&
+          !line.includes("extViews") &&
+          !line.includes("impression_count") &&
+          !line.includes("impressionCount")
         ) {
           continue;
         }
-        const jsonStart = line.indexOf("{");
-        if (jsonStart === -1) continue;
-        try {
-          const parsed = JSON.parse(line.slice(jsonStart));
-          extractViewsFromObject(parsed);
-        } catch {
-          // Fall through to regex extraction below
+        if (!tryParseFlightLine(line)) {
+          unparsedLines.push(line);
         }
       }
+    } else {
+      unparsedLines = [normalized];
     }
 
-    // 2. Targeted proximity regex for rest_id / id_str + views.count inside raw RSC chunks
-    const viewsRe = /"(?:views|ext_views|extViews)"\s*:\s*\{[^{}]{0,120}"count"\s*:\s*"?(\d+)"?|"view(?:s)?_?[Cc]ount"\s*:\s*"?(\d+)"?/g;
-    const idRe = /"(?:rest_id|restId|id_str|idStr|tweet_id|tweetId)"\s*:\s*"(\d{5,25})"/g;
+    if (!unparsedLines.length) return;
+    const fallbackText = unparsedLines.join("\n");
+
+    // 2. Targeted proximity regex for tweet ID + views inside unparsed RSC/hydration chunks
+    const viewsRe =
+      /"(?:views|ext_views|extViews|view_count_info|viewCountInfo|views_info|viewsInfo)"\s*:\s*\{[^{}]{0,160}"count"\s*:\s*"?(\d+)"?|"(?:views?_?[Cc]ount|impression_?[Cc]ount)"\s*:\s*"?(\d+)"?|"views"\s*:\s*(\d+)/g;
+    const tweetTypeIdRe = /"__typename"\s*:\s*"Tweet"\s*,\s*"rest_id"\s*:\s*"(\d{5,25})"/g;
+    const idRe = /"(?:rest_id|restId|id_str|idStr|tweet_id|tweetId|post_id|postId)"\s*:\s*"(\d{5,25})"/g;
+    const genericIdRe = /"id"\s*:\s*"(\d{5,25})"/g;
 
     let match;
     let matchesChecked = 0;
-    while ((match = viewsRe.exec(normalized)) !== null && matchesChecked < 2000) {
+    while ((match = viewsRe.exec(fallbackText)) !== null && matchesChecked < 2500) {
       matchesChecked += 1;
-      const count = match[1] ?? match[2];
+      const count = match[1] ?? match[2] ?? match[3];
       if (!count) continue;
-      const windowStart = Math.max(0, match.index - 1200);
-      const windowEnd = Math.min(normalized.length, match.index + 300);
-      const slice = normalized.slice(windowStart, windowEnd);
+
+      // Wide backward window because core.user_results can sit between tweet rest_id and views
+      const windowStart = Math.max(0, match.index - 6000);
+      const windowEnd = Math.min(fallbackText.length, match.index + 2500);
+      const slice = fallbackText.slice(windowStart, windowEnd);
       const relPos = match.index - windowStart;
 
-      // Pick the closest preceding tweet ID, or nearest following ID if none precedes
-      let bestPrevId = null;
-      let bestPrevDist = Infinity;
-      let bestNextId = null;
-      let bestNextDist = Infinity;
-      idRe.lastIndex = 0;
-      let idMatch;
-      while ((idMatch = idRe.exec(slice)) !== null) {
-        const dist = relPos - idMatch.index;
-        if (dist >= 0 && dist < bestPrevDist) {
-          bestPrevDist = dist;
-          bestPrevId = idMatch[1];
-        } else if (dist < 0 && -dist < bestNextDist) {
-          bestNextDist = -dist;
-          bestNextId = idMatch[1];
+      // Priority A: closest preceding `"__typename":"Tweet","rest_id":"..."`
+      let bestId = null;
+      let bestDist = Infinity;
+      tweetTypeIdRe.lastIndex = 0;
+      let m;
+      while ((m = tweetTypeIdRe.exec(slice)) !== null) {
+        const dist = relPos - m.index;
+        if (dist >= 0 && dist < bestDist) {
+          bestDist = dist;
+          bestId = m[1];
         }
       }
-      const bestId = bestPrevId || bestNextId;
+
+      // Priority B: closest non-User tweet ID before or after `views` (e.g. legacy.id_str after views)
+      if (!bestId) {
+        let bestPrevId = null;
+        let bestPrevDist = Infinity;
+        let bestNextId = null;
+        let bestNextDist = Infinity;
+        idRe.lastIndex = 0;
+        while ((m = idRe.exec(slice)) !== null) {
+          if (isLikelyUserIdContext(slice, m.index)) continue;
+          const dist = relPos - m.index;
+          if (dist >= 0 && dist < bestPrevDist) {
+            bestPrevDist = dist;
+            bestPrevId = m[1];
+          } else if (dist < 0 && -dist < bestNextDist) {
+            // Stop forward scan if a new Tweet object started before this ID
+            const between = slice.slice(relPos, m.index);
+            if (between.includes('"__typename":"Tweet"') || between.includes('"__typename": "Tweet"')) {
+              continue;
+            }
+            bestNextDist = -dist;
+            bestNextId = m[1];
+          }
+        }
+        bestId = (bestPrevDist <= 1200 ? bestPrevId : null) || bestNextId || bestPrevId;
+      }
+
+      // Priority C: nearby generic `"id":"<digits>"` for normalized x-web objects
+      if (!bestId) {
+        const nearStart = Math.max(0, relPos - 800);
+        const nearEnd = Math.min(slice.length, relPos + 800);
+        const nearSlice = slice.slice(nearStart, nearEnd);
+        const nearRel = relPos - nearStart;
+        let nearBestDist = Infinity;
+        genericIdRe.lastIndex = 0;
+        while ((m = genericIdRe.exec(nearSlice)) !== null) {
+          if (isLikelyUserIdContext(nearSlice, m.index)) continue;
+          const dist = Math.abs(nearRel - m.index);
+          if (dist < nearBestDist) {
+            nearBestDist = dist;
+            bestId = m[1];
+          }
+        }
+      }
+
       if (bestId) {
         recordView(bestId, count);
       }
@@ -349,7 +542,10 @@
               !ct.includes("json") &&
               !ct.includes("text/") &&
               !ct.includes("javascript") &&
-              !ct.includes("octet-stream")
+              !ct.includes("octet-stream") &&
+              !ct.includes("x-component") &&
+              !ct.includes("rsc") &&
+              !ct.includes("stream")
             ) {
               return;
             }
@@ -397,12 +593,15 @@
     };
   }
 
-  // 3. Scan inline SSR/RSC scripts for initial hydrated tweets
+  // 3. Scan inline SSR/RSC scripts for initial hydrated tweets (handles streaming SSR scripts too)
+  const scannedScripts = new WeakMap();
   function scanInitialScripts() {
     const scripts = document.querySelectorAll("script:not([src])");
     for (const script of scripts) {
       const text = script.textContent;
       if (!text || text.length < 40 || text.length > 5_000_000) continue;
+      if (scannedScripts.get(script) === text.length) continue;
+      scannedScripts.set(script, text.length);
       extractViewsFromFlightText(text);
     }
   }
@@ -421,7 +620,28 @@
   }
 
   // 4. Bounded React fiber probe for SSR/cached tweets whose network response wasn't seen
-  function extractViewsFromFiber(el) {
+  const SKIP_FIBER_KEYS = new Set([
+    "children",
+    "style",
+    "ref",
+    "key",
+    "_owner",
+    "_store",
+    "__self",
+    "__source",
+    "className",
+    "dangerouslySetInnerHTML"
+  ]);
+
+  function isPlainDataObject(val) {
+    if (!val || typeof val !== "object") return false;
+    if (val instanceof Node || val === window || val === document) return false;
+    // Skip React elements (have $$typeof symbol)
+    if (val.$$typeof) return false;
+    return true;
+  }
+
+  function extractViewsFromFiber(el, visitedFibers) {
     if (!el || typeof el !== "object") return;
     let fiberKey = "";
     for (const key of Object.keys(el)) {
@@ -434,35 +654,101 @@
 
     let fiber = el[fiberKey];
     let depth = 0;
-    while (fiber && depth < 14) {
+    while (fiber && depth < 30) {
+      if (visitedFibers) {
+        if (visitedFibers.has(fiber)) break;
+        visitedFibers.add(fiber);
+      }
+
       const props = fiber.memoizedProps;
       if (props && typeof props === "object") {
-        // Check common tweet prop containers without walking the full React tree
-        for (const propKey of ["tweet", "post", "item", "data", "entry", "status", "tweetResult"]) {
-          if (props[propKey] && typeof props[propKey] === "object") {
-            extractViewsFromObject(props[propKey], 400);
+        const directId = getDirectTweetId(props);
+        const directCount = getDirectViewCount(props);
+        if (directId && directCount !== null) {
+          recordView(directId, directCount);
+        }
+
+        const propKeys = Object.keys(props);
+        for (let i = 0; i < propKeys.length; i += 1) {
+          const propKey = propKeys[i];
+          if (SKIP_FIBER_KEYS.has(propKey)) continue;
+          let val;
+          try {
+            val = props[propKey];
+          } catch {
+            continue;
+          }
+          if (isPlainDataObject(val)) {
+            extractViewsFromObject(val, 600);
           }
         }
-        const id = getDirectTweetId(props);
-        const count = getDirectViewCount(props);
-        if (id && count !== null) {
-          recordView(id, count);
-        }
       }
+
+      // Inspect bounded hook states (e.g. query/store/selector hooks on x-web components)
+      let hookState = fiber.memoizedState;
+      let hookSteps = 0;
+      while (hookState && typeof hookState === "object" && hookSteps < 10) {
+        const stateVal = hookState.memoizedState;
+        if (isPlainDataObject(stateVal)) {
+          extractViewsFromObject(stateVal, 400);
+        }
+        hookState = hookState.next;
+        hookSteps += 1;
+      }
+
       fiber = fiber.return;
       depth += 1;
     }
   }
 
-  function probeDomFibers() {
-    const articles = document.querySelectorAll('article, [data-testid="tweet"]');
-    const limit = Math.min(articles.length, 40);
-    for (let i = 0; i < limit; i += 1) {
-      const article = articles[i];
-      extractViewsFromFiber(article);
-      const group = article.querySelector('[role="group"]');
-      if (group) extractViewsFromFiber(group);
+  function probeArticleElement(el, visitedFibers) {
+    if (!el) return;
+    extractViewsFromFiber(el, visitedFibers);
+    const parentCard = el.parentElement?.closest('[role="article"]');
+    if (parentCard && parentCard !== el) {
+      extractViewsFromFiber(parentCard, visitedFibers);
     }
+    const group = el.querySelector('[role="group"]');
+    if (group) extractViewsFromFiber(group, visitedFibers);
+  }
+
+  function probeDomFibers(missingIds) {
+    scanInitialScripts();
+    const visitedFibers = new WeakSet();
+    const probedEls = new Set();
+
+    // Target specific tweets whose view counts are currently missing (works at any scroll depth)
+    if (Array.isArray(missingIds) && missingIds.length) {
+      const targetLimit = Math.min(missingIds.length, 40);
+      for (let i = 0; i < targetLimit; i += 1) {
+        const id = String(missingIds[i] || "").trim();
+        if (!ID_RE.test(id) || viewsCache.has(id)) continue;
+        const card =
+          document.querySelector(`[data-href*="/status/${id}"]`) ||
+          document.querySelector(`a[href*="/status/${id}"]`)?.closest('article, [data-testid="tweet"], [role="article"]');
+        if (card && !probedEls.has(card)) {
+          probedEls.add(card);
+          probeArticleElement(card, visitedFibers);
+          const innerArticle = card.matches("article") ? null : card.querySelector("article");
+          if (innerArticle && !probedEls.has(innerArticle)) {
+            probedEls.add(innerArticle);
+            probeArticleElement(innerArticle, visitedFibers);
+          }
+        }
+      }
+    }
+
+    // Fallback sweep of articles in DOM
+    if (probedEls.size < 25) {
+      const articles = document.querySelectorAll('article, [data-testid="tweet"], div[role="article"]');
+      for (let i = 0; i < articles.length && probedEls.size < 45; i += 1) {
+        const el = articles[i];
+        if (probedEls.has(el)) continue;
+        probedEls.add(el);
+        probeArticleElement(el, visitedFibers);
+      }
+    }
+
     flushBatch();
   }
 
@@ -473,7 +759,7 @@
       scanInitialScripts();
       sendSnapshot();
     } else if (type === "XSWEEP_VIEWS_PROBE_DOM") {
-      probeDomFibers();
+      probeDomFibers(event.data?.missingIds);
     }
   });
 })();
