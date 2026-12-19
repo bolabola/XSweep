@@ -19,4 +19,4 @@ We do not use analytics algorithms, trackers, or marketing endpoints. The only n
 We may update this Privacy Policy from time to time if the functionality of the Extension changes or the Chrome Web Store rules require modification. 
 
 ## Contact Us
-If you have any questions or suggestions about our Privacy Policy, please open an issue in the public GitHub repository or contact the developer via X (@token_garden).
+If you have any questions or suggestions about our Privacy Policy, please open an issue in the public GitHub repository.

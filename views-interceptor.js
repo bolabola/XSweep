@@ -5,11 +5,15 @@
   const MAX_CACHE_ENTRIES = 6000;
   const TRIM_BATCH_SIZE = 1000;
   const ID_RE = /^\d{5,25}$/;
+  const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
   const STATIC_EXT_RE = /\.(?:js|mjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|m4s|m3u8|webm|mp3|ogg|wasm)(?:$|[?#])/i;
 
   const viewsCache = new Map();
+  const mutualCache = new Map();
   let pendingBatch = Object.create(null);
   let pendingCount = 0;
+  let pendingMutuals = Object.create(null);
+  let pendingMutualCount = 0;
   let flushTimer = null;
 
   function parseNonNegativeInt(raw) {
@@ -54,16 +58,52 @@
     return true;
   }
 
+  function recordMutual(rawHandle, isMutual, definitive = true) {
+    if (!rawHandle || typeof rawHandle !== "string") return false;
+    const handle = rawHandle.trim().replace(/^@+/, "").toLowerCase();
+    if (!HANDLE_RE.test(handle)) return false;
+    const next = Boolean(isMutual);
+    const prev = mutualCache.get(handle);
+    if (!definitive && prev === true && !next) return false;
+    if (prev === next) return false;
+    mutualCache.set(handle, next);
+
+    if (mutualCache.size > MAX_CACHE_ENTRIES) {
+      let removed = 0;
+      for (const key of mutualCache.keys()) {
+        mutualCache.delete(key);
+        removed += 1;
+        if (removed >= TRIM_BATCH_SIZE) break;
+      }
+    }
+
+    pendingMutuals[handle] = next;
+    pendingMutualCount += 1;
+    scheduleFlush();
+    return true;
+  }
+
   function flushBatch() {
     flushTimer = null;
-    if (!pendingCount) return;
-    const views = pendingBatch;
-    pendingBatch = Object.create(null);
-    pendingCount = 0;
-    try {
-      window.postMessage({ type: "XSWEEP_VIEWS_DATA", views }, window.location.origin);
-    } catch {
-      // Ignore postMessage errors on transient frames
+    if (pendingCount) {
+      const views = pendingBatch;
+      pendingBatch = Object.create(null);
+      pendingCount = 0;
+      try {
+        window.postMessage({ type: "XSWEEP_VIEWS_DATA", views }, window.location.origin);
+      } catch {
+        // Ignore postMessage errors on transient frames
+      }
+    }
+    if (pendingMutualCount) {
+      const mutuals = pendingMutuals;
+      pendingMutuals = Object.create(null);
+      pendingMutualCount = 0;
+      try {
+        window.postMessage({ type: "XSWEEP_RELATIONS_DATA", mutuals }, window.location.origin);
+      } catch {
+        // Ignore postMessage errors on transient frames
+      }
     }
   }
 
@@ -73,15 +113,92 @@
   }
 
   function sendSnapshot() {
-    if (!viewsCache.size) return;
-    const views = Object.create(null);
-    for (const [id, count] of viewsCache.entries()) {
-      views[id] = count;
+    if (viewsCache.size) {
+      const views = Object.create(null);
+      for (const [id, count] of viewsCache.entries()) {
+        views[id] = count;
+      }
+      try {
+        window.postMessage({ type: "XSWEEP_VIEWS_DATA", views }, window.location.origin);
+      } catch {
+        // Ignore
+      }
     }
-    try {
-      window.postMessage({ type: "XSWEEP_VIEWS_DATA", views }, window.location.origin);
-    } catch {
-      // Ignore
+    if (mutualCache.size) {
+      const mutuals = Object.create(null);
+      for (const [handle, isMutual] of mutualCache.entries()) {
+        mutuals[handle] = isMutual;
+      }
+      try {
+        window.postMessage({ type: "XSWEEP_RELATIONS_DATA", mutuals }, window.location.origin);
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  function firstBool(...vals) {
+    for (const v of vals) {
+      if (typeof v === "boolean") return v;
+    }
+    return undefined;
+  }
+
+  function extractUserRelationFromNode(obj) {
+    if (!obj || typeof obj !== "object") return;
+    const rawHandle =
+      obj.core?.screen_name ??
+      obj.core?.screenName ??
+      obj.legacy?.screen_name ??
+      obj.legacy?.screenName ??
+      obj.screen_name ??
+      obj.screenName ??
+      obj.username ??
+      obj.handle;
+    if (typeof rawHandle !== "string" || !rawHandle) return;
+
+    const rel =
+      obj.relationship_perspectives ||
+      obj.relationshipPerspectives ||
+      obj.relationship ||
+      obj.viewer ||
+      null;
+    const leg = obj.legacy && typeof obj.legacy === "object" ? obj.legacy : null;
+
+    const following = firstBool(
+      rel?.following,
+      rel?.is_following,
+      rel?.isFollowing,
+      leg?.following,
+      obj.following,
+      obj.is_following,
+      obj.isFollowing
+    );
+    const followedBy = firstBool(
+      rel?.followed_by,
+      rel?.followedBy,
+      rel?.follows_you,
+      rel?.followsYou,
+      rel?.is_followed_by,
+      rel?.isFollowedBy,
+      leg?.followed_by,
+      leg?.followedBy,
+      obj.followed_by,
+      obj.followedBy,
+      obj.follows_you,
+      obj.followsYou,
+      obj.is_followed_by,
+      obj.isFollowedBy
+    );
+
+    if (following === undefined && followedBy === undefined) return;
+    if (following === true && followedBy === true) {
+      recordMutual(rawHandle, true, true);
+    } else if (following === false || followedBy === false) {
+      recordMutual(rawHandle, false, true);
+    } else {
+      // Only one side was explicitly `true` and the other omitted (partial payload or false omitted)
+      recordMutual(rawHandle, false, false);
     }
   }
 
@@ -203,6 +320,7 @@
       if (id && count !== null) {
         recordView(id, count);
       }
+      extractUserRelationFromNode(node);
 
       // Handle retweet/repost wrappers whose own views.count is omitted
       const rtRaw =
@@ -356,7 +474,11 @@
       text.includes("ext_views") ||
       text.includes("extViews") ||
       text.includes("impression_count") ||
-      text.includes("impressionCount");
+      text.includes("impressionCount") ||
+      text.includes("followed_by") ||
+      text.includes("followedBy") ||
+      text.includes("relationship_perspectives") ||
+      text.includes("relationshipPerspectives");
     if (!hasMarker) return;
 
     const normalized = decodeInlineFlightText(text);
@@ -374,7 +496,11 @@
           !line.includes("ext_views") &&
           !line.includes("extViews") &&
           !line.includes("impression_count") &&
-          !line.includes("impressionCount")
+          !line.includes("impressionCount") &&
+          !line.includes("followed_by") &&
+          !line.includes("followedBy") &&
+          !line.includes("relationship_perspectives") &&
+          !line.includes("relationshipPerspectives")
         ) {
           continue;
         }
@@ -667,6 +793,7 @@
         if (directId && directCount !== null) {
           recordView(directId, directCount);
         }
+        extractUserRelationFromNode(props);
 
         const propKeys = Object.keys(props);
         for (let i = 0; i < propKeys.length; i += 1) {

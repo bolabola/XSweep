@@ -72,3 +72,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   return false;
 });
+
+chrome.action.onClicked.addListener(async (tab) => {
+  if (!tab?.id) return;
+  try {
+    const res = await chrome.tabs.sendMessage(tab.id, {
+      type: "TOGGLE_PANEL",
+      source: "action"
+    });
+    if (res?.ok) return;
+  } catch {
+    // Active tab is not an X page or content script is not injected yet
+  }
+  const url = String(tab.url || "");
+  if (!/^https:\/\/(x|twitter)\.com\//i.test(url)) {
+    await chrome.tabs.create({ url: "https://x.com/home" });
+  }
+});

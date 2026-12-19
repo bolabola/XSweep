@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "XSweep",
   "version": "1.2.1",
-  "description": "Upgrade your X (Twitter) feed: restore timeline view counts, smart batch unfollow, one-click Lists manager, and instant block.",
+  "description": "Upgrade your X Home feed: restore view counts, mutual follow badges, smart batch unfollow, one-click Lists, and instant block.",
   "permissions": ["storage", "webRequest"],
   "host_permissions": [
     "https://x.com/*",
