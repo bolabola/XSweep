@@ -6,6 +6,7 @@
   const TRIM_BATCH_SIZE = 1000;
   const ID_RE = /^\d{5,25}$/;
   const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
+  const EXCLUDED_TYPENAMES = new Set(["User", "List", "Space", "Community", "Card"]);
   const STATIC_EXT_RE = /\.(?:js|mjs|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp4|m4s|m3u8|webm|mp3|ogg|wasm)(?:$|[?#])/i;
 
   const viewsCache = new Map();
@@ -196,10 +197,8 @@
       recordMutual(rawHandle, true, true);
     } else if (following === false || followedBy === false) {
       recordMutual(rawHandle, false, true);
-    } else {
-      // Only one side was explicitly `true` and the other omitted (partial payload or false omitted)
-      recordMutual(rawHandle, false, false);
     }
+    // If only one side was explicitly `true` and the other omitted, do not overwrite cache with `false`
   }
 
   function getDirectTweetId(obj) {
@@ -225,11 +224,11 @@
         if (ID_RE.test(s)) return s;
       }
     }
-    // Fallback to obj.id for normalized x-web tweet objects (skip User / Media objects)
+    // Fallback to obj.id for normalized x-web tweet objects (skip non-tweet objects)
     if (
       obj.id !== undefined &&
       obj.id !== null &&
-      obj.__typename !== "User" &&
+      !EXCLUDED_TYPENAMES.has(obj.__typename) &&
       !obj.screen_name &&
       !obj.screenName &&
       !obj.media_key &&
@@ -649,6 +648,47 @@
     return url.origin === window.location.origin;
   }
 
+  const MAX_PAYLOAD_BYTES = 5_000_000;
+
+  async function readTextBounded(response, maxBytes = MAX_PAYLOAD_BYTES) {
+    const body = response?.body;
+    if (!body || typeof body.getReader !== "function") {
+      const text = await response.text();
+      return text.length > maxBytes ? null : text;
+    }
+    const reader = body.getReader();
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    let totalBytes = 0;
+    const chunks = [];
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        totalBytes += value ? value.byteLength : 0;
+        if (totalBytes > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore cancel errors
+          }
+          return null;
+        }
+        if (value) {
+          chunks.push(decoder.decode(value, { stream: true }));
+        }
+      }
+      chunks.push(decoder.decode());
+      return chunks.join("");
+    } catch {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore cancel errors
+      }
+      return null;
+    }
+  }
+
   // 1. Intercept window.fetch
   const origFetch = window.fetch;
   if (typeof origFetch === "function") {
@@ -663,19 +703,25 @@
             const response = await result;
             if (!response || !response.ok) return;
             const ct = String(response.headers?.get("content-type") || "").toLowerCase();
+            if (ct.includes("event-stream")) return;
             if (
               ct &&
               !ct.includes("json") &&
               !ct.includes("text/") &&
               !ct.includes("javascript") &&
-              !ct.includes("octet-stream") &&
               !ct.includes("x-component") &&
-              !ct.includes("rsc") &&
-              !ct.includes("stream")
+              !ct.includes("rsc")
             ) {
               return;
             }
-            const text = await response.clone().text();
+            const clHeader = response.headers?.get("content-length");
+            if (clHeader !== null && clHeader !== undefined && clHeader !== "") {
+              const contentLength = Number(clHeader);
+              if (Number.isFinite(contentLength) && contentLength > MAX_PAYLOAD_BYTES) {
+                return;
+              }
+            }
+            const text = await readTextBounded(response.clone(), MAX_PAYLOAD_BYTES);
             if (text) processPayloadText(text);
           } catch {
             // Ignore aborted or opaque responses
@@ -693,27 +739,36 @@
   if (typeof origXhrOpen === "function" && typeof origXhrSend === "function") {
     XMLHttpRequest.prototype.open = function xsweepXhrOpen(method, url, ...rest) {
       this.__xswUrl = url;
+      if (this.__xswLoadHandler) {
+        this.removeEventListener("load", this.__xswLoadHandler);
+        this.__xswLoadHandler = null;
+      }
       return origXhrOpen.apply(this, [method, url, ...rest]);
     };
 
     XMLHttpRequest.prototype.send = function xsweepXhrSend(...args) {
+      if (this.__xswLoadHandler) {
+        this.removeEventListener("load", this.__xswLoadHandler);
+        this.__xswLoadHandler = null;
+      }
       if (shouldInspectUrl(this.__xswUrl)) {
-        this.addEventListener(
-          "load",
-          function onXhrLoad() {
-            try {
-              if (this.status < 200 || this.status >= 300) return;
-              if (this.responseType === "json" && this.response) {
-                extractViewsFromObject(this.response);
-              } else if (this.responseType === "" || this.responseType === "text") {
-                if (this.responseText) processPayloadText(this.responseText);
+        const handler = function onXhrLoad() {
+          try {
+            if (this.status < 200 || this.status >= 300) return;
+            if (this.responseType === "json" && this.response) {
+              extractViewsFromObject(this.response);
+            } else if (this.responseType === "" || this.responseType === "text") {
+              const text = this.responseText;
+              if (text && text.length <= MAX_PAYLOAD_BYTES) {
+                processPayloadText(text);
               }
-            } catch {
-              // Ignore non-text / inaccessible XHR payloads
             }
-          },
-          { once: true }
-        );
+          } catch {
+            // Ignore non-text / inaccessible XHR payloads
+          }
+        };
+        this.__xswLoadHandler = handler;
+        this.addEventListener("load", handler, { once: true });
       }
       return origXhrSend.apply(this, args);
     };
@@ -879,6 +934,8 @@
     flushBatch();
   }
 
+  let lastProbeAt = 0;
+
   window.addEventListener("message", (event) => {
     if (event.source !== window || event.origin !== window.location.origin) return;
     const type = event.data?.type;
@@ -886,6 +943,9 @@
       scanInitialScripts();
       sendSnapshot();
     } else if (type === "XSWEEP_VIEWS_PROBE_DOM") {
+      const now = Date.now();
+      if (now - lastProbeAt < 500) return;
+      lastProbeAt = now;
       probeDomFibers(event.data?.missingIds);
     }
   });

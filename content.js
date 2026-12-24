@@ -6,6 +6,7 @@ const UI_SETTINGS_KEY = "xsw_ui_settings_v1";
 const UNFOLLOW_DEFAULTS = {
   unfollowAllSpeed: "slow",
   protectFollowBack: true,
+  includeUnknownActivity: false,
   protectedAccounts: "",
   followerLimit: 5000,
   inactiveDays: 30
@@ -25,13 +26,22 @@ let uiSettings = { ...UI_SETTINGS_DEFAULTS };
 const SPEED_DELAYS = {
   fast: [100, 200],
   normal: [1000, 2000],
-  slow: [2000, 4000],
-  veryslow: [10000, 20000]
+  slow: [2000, 4000]
 };
+
+const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
+const RESERVED_PATHS = new Set([
+  "home", "explore", "messages", "notifications", "search", "compose", "settings", "i",
+  "lists", "bookmarks", "communities", "jobs", "grok", "premium", "tos", "privacy",
+  "login", "logout", "signup", "intent", "hashtag", "download", "about",
+  "who_to_follow", "verified-choose"
+]);
 
 const runtimeState = {
   activeTab: "unfollow",
   running: false,
+  stopRequested: false,
+  confirmBatch: false,
   count: 0,
   target: 0,
   message: "Ready",
@@ -40,12 +50,14 @@ const runtimeState = {
   authToken: "",
   csrfToken: "",
   loadingUsers: false,
+  loadingMore: false,
   previewLoading: false,
   previewOpen: false,
   unfollowUsers: [],
   filteredUsers: [],
   unfollowedSet: new Set(),
-  nextCursor: -1,
+  busyHandles: new Set(),
+  nextCursor: "-1",
   graphqlQueries: {}
 };
 
@@ -54,8 +66,66 @@ const ui = {
   root: null
 };
 
+let renderSeq = 0;
+let filterInputTimer = null;
+let extensionInvalidated = false;
+let refreshIntervalId = null;
+let hasInjectedHomeUi = false;
+let homeTimelineMounted = false;
+let timelineScanRaf = 0;
+
+function isContextInvalidatedError(err) {
+  return /Extension context invalidated/i.test(String(err?.message || err || ""));
+}
+
+function handleExtensionInvalidated() {
+  if (extensionInvalidated) return;
+  extensionInvalidated = true;
+  if (refreshIntervalId !== null) {
+    clearInterval(refreshIntervalId);
+    refreshIntervalId = null;
+  }
+  if (timelineScanRaf) {
+    cancelAnimationFrame(timelineScanRaf);
+    timelineScanRaf = 0;
+  }
+  try {
+    timelineObserver?.disconnect();
+  } catch {
+    // Ignore
+  }
+  try {
+    themeObserver?.disconnect();
+  } catch {
+    // Ignore
+  }
+}
+
+function isExtensionValid() {
+  if (extensionInvalidated) return false;
+  try {
+    if (!chrome?.runtime?.id) {
+      handleExtensionInvalidated();
+      return false;
+    }
+    return true;
+  } catch {
+    handleExtensionInvalidated();
+    return false;
+  }
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function interruptibleSleep(ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (runtimeState.stopRequested) return;
+    const remaining = end - Date.now();
+    await sleep(Math.min(150, Math.max(0, remaining)));
+  }
 }
 
 function rand(min, max) {
@@ -66,11 +136,32 @@ function textOf(el) {
   return (el?.innerText || el?.textContent || "").trim();
 }
 
+function isValidHandle(h) {
+  return typeof h === "string" && HANDLE_RE.test(h);
+}
+
+function sanitizeAvatarUrl(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  try {
+    const url = new URL(raw.trim());
+    return url.protocol === "https:" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+function normalizeNonNegativeInt(raw, fallback = 0) {
+  if (raw === null || raw === undefined) return fallback;
+  if (typeof raw === "string" && raw.trim() === "") return 0;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.floor(num));
+}
+
 function extractHandleFromPath() {
   const parts = window.location.pathname.split("/").filter(Boolean);
   const candidate = String(parts[0] || "").trim();
-  const reserved = new Set(["home", "explore", "messages", "notifications", "search", "compose", "settings", "i"]);
-  if (!/^[A-Za-z0-9_]{1,15}$/.test(candidate) || reserved.has(candidate.toLowerCase())) {
+  if (!isValidHandle(candidate) || RESERVED_PATHS.has(candidate.toLowerCase())) {
     return "";
   }
   return candidate.toLowerCase();
@@ -128,20 +219,21 @@ function getFollowerPreset(value) {
 
 function renderChoiceButton(group, value, label, current) {
   const selected = current === value ? " xur-choice-active" : "";
-  return `<button class="xur-choice${selected}" data-choice-group="${escapeHtml(group)}" data-choice-value="${escapeHtml(value)}">${label}</button>`;
+  return `<button class="xur-choice${selected}" data-choice-group="${escapeHtml(group)}" data-choice-value="${escapeHtml(value)}">${escapeHtml(label)}</button>`;
 }
 
 function normalizeUser(user) {
-  const screenName = String(user?.screen_name || "").toLowerCase();
+  const rawScreenName = String(user?.screen_name || "").trim().replace(/^@+/, "").toLowerCase();
+  const screenName = isValidHandle(rawScreenName) ? rawScreenName : "";
   const lastStatusAt = user?.status?.created_at || null;
   return {
-    id: user?.id_str || String(user?.id || screenName),
-    name: user?.name || screenName,
+    id: String(user?.id_str || user?.id || screenName),
+    name: String(user?.name || screenName),
     screen_name: screenName,
-    description: user?.description || "",
+    description: String(user?.description || ""),
     followers_count: Number.isFinite(user?.followers_count) ? user.followers_count : Number(user?.followers_count || 0),
     friends_count: Number.isFinite(user?.friends_count) ? user.friends_count : Number(user?.friends_count || 0),
-    profile_image_url_https: user?.profile_image_url_https || user?.profile_image_url || "",
+    profile_image_url_https: sanitizeAvatarUrl(user?.profile_image_url_https || user?.profile_image_url || ""),
     followed_by: Boolean(user?.followed_by),
     following: Boolean(user?.following),
     status_created_at: lastStatusAt,
@@ -150,12 +242,23 @@ function normalizeUser(user) {
 }
 
 async function getStorage(key, defaults) {
-  const raw = await chrome.storage.local.get(key);
-  return { ...defaults, ...(raw?.[key] || {}) };
+  if (!isExtensionValid()) return { ...defaults };
+  try {
+    const raw = await chrome.storage.local.get(key);
+    return { ...defaults, ...(raw?.[key] || {}) };
+  } catch (err) {
+    if (isContextInvalidatedError(err)) handleExtensionInvalidated();
+    return { ...defaults };
+  }
 }
 
 async function setStorage(key, value) {
-  await chrome.storage.local.set({ [key]: value });
+  if (!isExtensionValid()) return;
+  try {
+    await chrome.storage.local.set({ [key]: value });
+  } catch (err) {
+    if (isContextInvalidatedError(err)) handleExtensionInvalidated();
+  }
 }
 
 function normalizeUiSettings(raw) {
@@ -171,8 +274,13 @@ function normalizeUiSettings(raw) {
 }
 
 async function loadUiSettings() {
-  const raw = await chrome.storage.local.get(UI_SETTINGS_KEY);
-  uiSettings = normalizeUiSettings(raw?.[UI_SETTINGS_KEY]);
+  if (!isExtensionValid()) return uiSettings;
+  try {
+    const raw = await chrome.storage.local.get(UI_SETTINGS_KEY);
+    uiSettings = normalizeUiSettings(raw?.[UI_SETTINGS_KEY]);
+  } catch (err) {
+    if (isContextInvalidatedError(err)) handleExtensionInvalidated();
+  }
   return uiSettings;
 }
 
@@ -211,30 +319,58 @@ async function updateUiSettings(patch) {
   }
 }
 
+function resetAccountScopedState() {
+  listCache.ownedLists = null;
+  listCache.fetchedAt = 0;
+  mutualUsersCache.clear();
+  runtimeState.unfollowUsers = [];
+  runtimeState.filteredUsers = [];
+  runtimeState.unfollowedSet.clear();
+  runtimeState.busyHandles.clear();
+  runtimeState.nextCursor = "-1";
+  runtimeState.confirmBatch = false;
+  runtimeState.count = 0;
+  runtimeState.target = 0;
+  runtimeState.previewOpen = false;
+}
+
 async function loadMyHandle() {
-  const raw = await chrome.storage.local.get(MY_ACCOUNT_KEY);
-  const account = raw?.[MY_ACCOUNT_KEY];
-  runtimeState.myHandle = String(account?.x_handle || account?.screen_name || "").replace(/^@+/, "").toLowerCase();
+  if (!isExtensionValid()) return runtimeState.myHandle;
+  try {
+    const raw = await chrome.storage.local.get(MY_ACCOUNT_KEY);
+    const account = raw?.[MY_ACCOUNT_KEY];
+    const candidate = String(account?.x_handle || account?.screen_name || "").trim().replace(/^@+/, "").toLowerCase();
+    runtimeState.myHandle = isValidHandle(candidate) ? candidate : "";
+  } catch (err) {
+    if (isContextInvalidatedError(err)) handleExtensionInvalidated();
+  }
   return runtimeState.myHandle;
 }
 
 async function saveMyHandle(handle) {
-  const value = String(handle || "").replace(/^@+/, "").toLowerCase();
-  if (!value) return;
+  const value = String(handle || "").trim().replace(/^@+/, "").toLowerCase();
+  if (!isValidHandle(value)) return;
   runtimeState.myHandle = value;
-  await chrome.storage.local.set({
-    [MY_ACCOUNT_KEY]: {
-      x_handle: value,
-      detected_at: new Date().toISOString()
-    }
-  });
+  if (!isExtensionValid()) return;
+  try {
+    await chrome.storage.local.set({
+      [MY_ACCOUNT_KEY]: {
+        x_handle: value,
+        detected_at: new Date().toISOString()
+      }
+    });
+  } catch (err) {
+    if (isContextInvalidatedError(err)) handleExtensionInvalidated();
+  }
 }
 
 function extractOwnHandleFromDom() {
   const profileLink = document.querySelector("a[data-testid='AppTabBar_Profile_Link'][href]");
   const href = String(profileLink?.getAttribute("href") || "");
   const match = href.match(/^\/([A-Za-z0-9_]{1,15})(?:$|[/?#])/);
-  if (match) return match[1].toLowerCase();
+  if (match && isValidHandle(match[1]) && !RESERVED_PATHS.has(match[1].toLowerCase())) {
+    return match[1].toLowerCase();
+  }
 
   if (
     document.querySelector("[data-testid='editProfileButton']") ||
@@ -253,34 +389,74 @@ function extractOwnHandleFromDom() {
     }
   }
 
-  const accountLinks = Array.from(document.querySelectorAll("nav a[href], header a[href], a[href]"));
+  const accountLinks = Array.from(document.querySelectorAll("nav a[href], header a[href]"));
   for (const link of accountLinks) {
     const url = String(link.getAttribute("href") || "");
     const label = `${textOf(link)} ${String(link.getAttribute("aria-label") || "")}`.toLowerCase();
     if (!label.includes("profile") && !label.includes("个人资料")) continue;
     const found = url.match(/^\/([A-Za-z0-9_]{1,15})(?:$|[/?#])/);
-    if (found) return found[1].toLowerCase();
+    if (found && isValidHandle(found[1]) && !RESERVED_PATHS.has(found[1].toLowerCase())) {
+      return found[1].toLowerCase();
+    }
   }
   return "";
 }
 
 async function ensureMyHandle() {
-  if (runtimeState.myHandle) return runtimeState.myHandle;
   const domHandle = extractOwnHandleFromDom();
-  if (domHandle) {
-    await saveMyHandle(domHandle);
+  if (domHandle && isValidHandle(domHandle)) {
+    if (runtimeState.myHandle && runtimeState.myHandle !== domHandle) {
+      resetAccountScopedState();
+      await saveMyHandle(domHandle);
+      scheduleTimelineScan();
+    } else if (!runtimeState.myHandle) {
+      const prevStored = await loadMyHandle();
+      if (prevStored && prevStored !== domHandle) {
+        resetAccountScopedState();
+      }
+      await saveMyHandle(domHandle);
+    }
     return domHandle;
   }
-  await loadMyHandle();
+  if (!runtimeState.myHandle) {
+    await loadMyHandle();
+  }
   return runtimeState.myHandle;
 }
 
-async function requestAuthHeaders() {
-  const response = await chrome.runtime.sendMessage({ requestingAuthHeaders: true });
-  runtimeState.authToken = response?.authToken?.value || runtimeState.authToken;
-  runtimeState.csrfToken = response?.csrfToken?.value || runtimeState.csrfToken;
-  if (response?.graphqlQueries) {
-    runtimeState.graphqlQueries = { ...runtimeState.graphqlQueries, ...response.graphqlQueries };
+function getCsrfTokenFromCookie() {
+  try {
+    const match = String(document.cookie || "").match(/(?:^|;\s*)ct0=([^;]+)/);
+    return match ? decodeURIComponent(match[1]).trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+async function requestAuthHeaders(forceRefresh = false) {
+  const cookieCsrf = getCsrfTokenFromCookie();
+  if (cookieCsrf) {
+    runtimeState.csrfToken = cookieCsrf;
+  }
+
+  if (!forceRefresh && runtimeState.authToken && runtimeState.csrfToken) {
+    return true;
+  }
+  if (!isExtensionValid()) {
+    return Boolean(runtimeState.authToken && runtimeState.csrfToken);
+  }
+  try {
+    const response = await chrome.runtime.sendMessage({ requestingAuthHeaders: true });
+    if (response?.authToken?.value) {
+      runtimeState.authToken = response.authToken.value;
+    }
+    const freshCookieCsrf = getCsrfTokenFromCookie();
+    runtimeState.csrfToken = freshCookieCsrf || response?.csrfToken?.value || runtimeState.csrfToken;
+    if (response?.graphqlQueries) {
+      runtimeState.graphqlQueries = { ...runtimeState.graphqlQueries, ...response.graphqlQueries };
+    }
+  } catch (err) {
+    if (isContextInvalidatedError(err)) handleExtensionInvalidated();
   }
   return Boolean(runtimeState.authToken && runtimeState.csrfToken);
 }
@@ -289,18 +465,17 @@ function apiHost() {
   return window.location.host.includes("twitter.com") ? "https://api.twitter.com" : "https://api.x.com";
 }
 
-async function apiGet(path, params = {}) {
-  await requestAuthHeaders();
+async function apiRequest(method, path, params = {}, retried = false) {
+  await requestAuthHeaders(retried);
+  const csrf = getCsrfTokenFromCookie() || runtimeState.csrfToken;
+  if (csrf) runtimeState.csrfToken = csrf;
   if (!runtimeState.authToken || !runtimeState.csrfToken) {
     throw new Error("Missing captured auth headers. Scroll X first so the extension can observe requests.");
   }
-  const url = new URL(path, apiHost());
-  Object.entries(params).forEach(([key, value]) => {
-    if (value !== undefined && value !== null && value !== "") {
-      url.searchParams.set(key, String(value));
-    }
-  });
-  const response = await fetch(url.toString(), {
+
+  let fetchUrl;
+  const fetchOptions = {
+    method,
     credentials: "include",
     headers: {
       authorization: runtimeState.authToken,
@@ -308,55 +483,74 @@ async function apiGet(path, params = {}) {
       "x-twitter-active-user": "yes",
       "x-twitter-auth-type": "OAuth2Session"
     }
-  });
-  const json = await response.json().catch(() => null);
-  if (!response.ok) {
-    const message = json?.errors?.[0]?.message || `Request failed: ${response.status}`;
-    const error = new Error(message);
-    error.payload = json;
-    throw error;
-  }
-  return json;
-}
+  };
 
-async function apiPost(path, params = {}) {
-  await requestAuthHeaders();
-  if (!runtimeState.authToken || !runtimeState.csrfToken) {
-    throw new Error("Missing captured auth headers. Scroll X first so the extension can observe requests.");
+  if (method === "POST") {
+    const body = new URLSearchParams();
+    Object.entries(params).forEach(([key, value]) => {
+      if (value !== undefined && value !== null && value !== "") {
+        body.set(key, String(value));
+      }
+    });
+    fetchUrl = new URL(path, apiHost()).toString();
+    fetchOptions.headers["content-type"] = "application/x-www-form-urlencoded; charset=UTF-8";
+    fetchOptions.body = body.toString();
+  } else {
+    const url = new URL(path, apiHost());
+    Object.entries(params).forEach(([key, value]) => {
+      if (value !== undefined && value !== null && value !== "") {
+        url.searchParams.set(key, String(value));
+      }
+    });
+    fetchUrl = url.toString();
   }
-  const body = new URLSearchParams();
-  Object.entries(params).forEach(([key, value]) => {
-    if (value !== undefined && value !== null && value !== "") {
-      body.set(key, String(value));
+
+  const response = await fetch(fetchUrl, fetchOptions);
+  const json = await response.json().catch(() => null);
+  if ((response.status === 401 || response.status === 403) && !retried) {
+    const prevAuthToken = runtimeState.authToken;
+    const prevCsrfToken = runtimeState.csrfToken;
+    await requestAuthHeaders(true);
+    const freshCookieCsrf = getCsrfTokenFromCookie();
+    if (freshCookieCsrf) runtimeState.csrfToken = freshCookieCsrf;
+
+    const authChanged =
+      runtimeState.authToken !== prevAuthToken ||
+      runtimeState.csrfToken !== prevCsrfToken;
+    const isCsrfOrAuthError =
+      response.status === 401 ||
+      (Array.isArray(json?.errors) &&
+        json.errors.some(
+          (e) => Number(e?.code) === 353 || /csrf|authenticat/i.test(String(e?.message || ""))
+        ));
+
+    if (authChanged || isCsrfOrAuthError) {
+      return apiRequest(method, path, params, true);
     }
-  });
-  const response = await fetch(new URL(path, apiHost()).toString(), {
-    method: "POST",
-    credentials: "include",
-    headers: {
-      authorization: runtimeState.authToken,
-      "x-csrf-token": runtimeState.csrfToken,
-      "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-      "x-twitter-active-user": "yes",
-      "x-twitter-auth-type": "OAuth2Session"
-    },
-    body: body.toString()
-  });
-  const json = await response.json().catch(() => null);
+  }
   if (!response.ok) {
     const message = json?.errors?.[0]?.message || `Request failed: ${response.status}`;
     const error = new Error(message);
     error.payload = json;
+    error.status = response.status;
     throw error;
   }
   return json;
 }
 
-async function loadRelationshipPage(screenName, cursor = -1) {
+function apiGet(path, params = {}) {
+  return apiRequest("GET", path, params, false);
+}
+
+function apiPost(path, params = {}) {
+  return apiRequest("POST", path, params, false);
+}
+
+async function loadRelationshipPage(screenName, cursor = "-1") {
   const result = await apiGet("/1.1/friends/list.json", {
     screen_name: screenName,
     count: 200,
-    cursor,
+    cursor: String(cursor || "-1"),
     skip_status: false,
     include_user_entities: false
   });
@@ -368,14 +562,19 @@ async function loadRelationshipPage(screenName, cursor = -1) {
   }
   return {
     users,
-    nextCursor: Number(result?.next_cursor ?? 0)
+    nextCursor: String(result?.next_cursor_str ?? result?.next_cursor ?? "0")
   };
 }
 
 async function loadFollowingPages(screenName, options = {}) {
   const maxPages = Math.max(1, Number(options.maxPages || 10));
   const dedupe = new Map();
-  let cursor = -1;
+  if (Array.isArray(options.existingUsers)) {
+    for (const u of options.existingUsers) {
+      if (u?.screen_name) dedupe.set(u.screen_name, u);
+    }
+  }
+  let cursor = String(options.startCursor || "-1");
   let pagesLoaded = 0;
 
   while (pagesLoaded < maxPages) {
@@ -389,10 +588,10 @@ async function loadFollowingPages(screenName, options = {}) {
     }
 
     runtimeState.message = `Loading page ${pagesLoaded} · ${dedupe.size} users loaded`;
-    await renderPanel();
+    if (ui.root) await renderPanel();
 
-    if (!page.nextCursor || page.nextCursor === 0 || page.nextCursor === cursor) {
-      cursor = 0;
+    if (!page.nextCursor || page.nextCursor === "0" || page.nextCursor === cursor) {
+      cursor = "0";
       break;
     }
     cursor = page.nextCursor;
@@ -426,8 +625,7 @@ async function unblockUser(screenName) {
 
 const listCache = {
   ownedLists: null,
-  fetchedAt: 0,
-  userIds: new Map()
+  fetchedAt: 0
 };
 
 function normalizeList(list) {
@@ -444,28 +642,52 @@ async function fetchOwnedLists(forceRefresh = false) {
   if (!forceRefresh && listCache.ownedLists && now - listCache.fetchedAt < 60000) {
     return listCache.ownedLists;
   }
-  const params = { count: 100 };
-  if (runtimeState.myHandle) {
-    params.screen_name = runtimeState.myHandle;
+  await ensureMyHandle();
+  const dedupe = new Map();
+  let cursor = "-1";
+  const maxPages = 5;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const params = { count: 100, cursor };
+    if (runtimeState.myHandle) {
+      params.screen_name = runtimeState.myHandle;
+    }
+    const result = await apiGet("/1.1/lists/ownerships.json", params);
+    const batch = Array.isArray(result?.lists) ? result.lists.map(normalizeList).filter((l) => l.id) : [];
+    for (const list of batch) {
+      dedupe.set(list.id, list);
+    }
+    const nextCursor = String(result?.next_cursor_str ?? result?.next_cursor ?? "0");
+    if (!nextCursor || nextCursor === "0" || nextCursor === cursor) break;
+    cursor = nextCursor;
   }
-  const result = await apiGet("/1.1/lists/ownerships.json", params);
-  const lists = Array.isArray(result?.lists) ? result.lists.map(normalizeList).filter((l) => l.id) : [];
+
+  const lists = [...dedupe.values()];
   listCache.ownedLists = lists;
-  listCache.fetchedAt = now;
+  listCache.fetchedAt = Date.now();
   return lists;
 }
 
 async function fetchUserListMemberships(screenName) {
-  const result = await apiGet("/1.1/lists/memberships.json", {
-    screen_name: screenName,
-    filter_to_owned_lists: true,
-    count: 100
-  });
   const ids = new Set();
-  const lists = Array.isArray(result?.lists) ? result.lists : [];
-  for (const list of lists) {
-    const id = String(list?.id_str || list?.id || "");
-    if (id) ids.add(id);
+  let cursor = "-1";
+  const maxPages = 5;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const result = await apiGet("/1.1/lists/memberships.json", {
+      screen_name: screenName,
+      filter_to_owned_lists: true,
+      count: 100,
+      cursor
+    });
+    const lists = Array.isArray(result?.lists) ? result.lists : [];
+    for (const list of lists) {
+      const id = String(list?.id_str || list?.id || "");
+      if (id) ids.add(id);
+    }
+    const nextCursor = String(result?.next_cursor_str ?? result?.next_cursor ?? "0");
+    if (!nextCursor || nextCursor === "0" || nextCursor === cursor) break;
+    cursor = nextCursor;
   }
   return ids;
 }
@@ -485,10 +707,25 @@ async function removeUserFromList(listId, screenName) {
 }
 
 const PROFILE_SUBTABS = new Set(["with_replies", "highlights", "articles", "media", "likes"]);
+const LIGHTBOX_PATH_RE = /^\/[^/]+\/status\/\d+\/(?:photo|video)(?:\/|$)/i;
 
 function isHomeTimelinePage() {
   const path = String(window.location.pathname || "").replace(/\/+$/, "").toLowerCase();
   return path === "/home";
+}
+
+function shouldInjectHomeTimeline() {
+  if (isHomeTimelinePage()) {
+    homeTimelineMounted = true;
+    return true;
+  }
+  if (homeTimelineMounted && LIGHTBOX_PATH_RE.test(window.location.pathname || "")) {
+    if (document.querySelector('[role="dialog"]') || hasInjectedHomeUi) {
+      return true;
+    }
+  }
+  homeTimelineMounted = false;
+  return false;
 }
 
 function isProfileMainPage() {
@@ -513,14 +750,21 @@ function getDelay(speed) {
 
 function filterUnfollowUsers(users, settings) {
   const protectedAccounts = parseProtectedAccounts(settings.protectedAccounts);
-  const followerLimit = Number(settings.followerLimit ?? 0);
-  const inactiveDays = Number(settings.inactiveDays || 0);
+  const followerLimit = normalizeNonNegativeInt(settings.followerLimit, 0);
+  const inactiveDays = normalizeNonNegativeInt(settings.inactiveDays, 0);
+  const includeUnknownActivity = Boolean(settings.includeUnknownActivity);
   return users.filter((user) => {
     if (!user.screen_name) return false;
     if (protectedAccounts.has(user.screen_name)) return false;
     if (settings.protectFollowBack && user.followed_by) return false;
     if (followerLimit > 0 && user.followers_count >= followerLimit) return false;
-    if (inactiveDays > 0 && user.daysInactive != null && user.daysInactive <= inactiveDays) return false;
+    if (inactiveDays > 0) {
+      if (user.daysInactive == null) {
+        if (!includeUnknownActivity) return false;
+      } else if (user.daysInactive <= inactiveDays) {
+        return false;
+      }
+    }
     return true;
   });
 }
@@ -770,9 +1014,16 @@ function ensureStyles() {
     .xsw-toggle-desc{font-size:12px;font-weight:400;line-height:16px;color:var(--xsw-muted)}
     .xsw-settings-dimmed{opacity:.55}
 
-    .xur-stats{display:flex;gap:16px;align-items:center;padding:12px 18px;font-size:14px;color:var(--xsw-muted);border-bottom:1px solid var(--xsw-border)}
+    .xur-stats{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:12px 18px;font-size:14px;color:var(--xsw-muted);border-bottom:1px solid var(--xsw-border)}
+    .xur-stats-left{display:flex;gap:16px;align-items:center}
     .xur-stat-item{display:flex;align-items:center;gap:4px}
     .xur-stat-val{color:var(--xsw-fg);font-weight:600}
+    .xur-btn-load-more{height:28px;padding:0 12px;font-size:12px;font-weight:600;color:var(--xsw-fg);background:transparent;border:1px solid var(--xsw-btn-border);border-radius:9999px;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:6px;transition:background-color .15s}
+    .xur-btn-load-more:hover:not(:disabled){background:var(--xsw-hover)}
+    .xur-btn-load-more:disabled{opacity:.65;cursor:not-allowed}
+    .xur-confirm-note{font-size:12px;color:#f4212e;line-height:16px}
+    .xur-btn-cancel{color:var(--xsw-fg);background:transparent;border:1px solid var(--xsw-btn-border);border-radius:9999px;height:38px;padding:0 16px;font-size:14px;font-weight:600;cursor:pointer;font-family:inherit;flex:1}
+    .xur-btn-cancel:hover:not(:disabled){background:var(--xsw-hover)}
 
     .xur-body{display:grid;gap:0;padding:0}
 
@@ -843,6 +1094,11 @@ function ensureStyles() {
 // ─── UI ──────────────────────────────────────────────
 
 function closePanel() {
+  if (filterInputTimer !== null) {
+    clearTimeout(filterInputTimer);
+    filterInputTimer = null;
+  }
+  runtimeState.confirmBatch = false;
   ui.root?.remove();
   ui.root = null;
 }
@@ -850,18 +1106,24 @@ function closePanel() {
 function renderUserRows(users) {
   return users.map((user) => {
     const isUnfollowed = runtimeState.unfollowedSet.has(user.screen_name);
+    const isBusy = runtimeState.running || runtimeState.busyHandles.has(user.screen_name);
+    const disabledAttr = isBusy ? " disabled" : "";
+    const avatarUrl = sanitizeAvatarUrl(user.profile_image_url_https);
+    const avatarHtml = avatarUrl
+      ? `<img class="xur-avatar" src="${escapeHtml(avatarUrl)}" alt="" />`
+      : `<div class="xur-avatar" aria-hidden="true"></div>`;
     const actionBtn = isUnfollowed
-      ? `<button class="xur-btn xur-btn-follow" data-refollow="${escapeHtml(user.screen_name)}">Follow</button>`
-      : `<button class="xur-btn xur-btn-soft" data-single="${escapeHtml(user.screen_name)}" style="height:30px;padding:0 12px">Unfollow</button>`;
+      ? `<button class="xur-btn xur-btn-follow" data-refollow="${escapeHtml(user.screen_name)}"${disabledAttr}>Follow</button>`
+      : `<button class="xur-btn xur-btn-soft" data-single="${escapeHtml(user.screen_name)}" style="height:30px;padding:0 12px"${disabledAttr}>Unfollow</button>`;
     return `
     <div class="xur-user${isUnfollowed ? " xur-user-unfollowed" : ""}">
-      <a href="https://x.com/${escapeHtml(user.screen_name)}" target="_blank" rel="noopener"><img class="xur-avatar" src="${escapeHtml(user.profile_image_url_https)}" /></a>
+      <a href="https://x.com/${escapeHtml(user.screen_name)}" target="_blank" rel="noopener">${avatarHtml}</a>
       <div style="min-width:0">
         <div class="xur-name">${escapeHtml(user.name)}</div>
         <div class="xur-handle">@${escapeHtml(user.screen_name)}</div>
         <div class="xur-meta">
-          <span class="xur-chip">${formatCount(user.followers_count)} followers</span>
-          <span class="xur-chip">${formatCount(user.friends_count)} following</span>
+          <span class="xur-chip">${escapeHtml(formatCount(user.followers_count))} followers</span>
+          <span class="xur-chip">${escapeHtml(formatCount(user.friends_count))} following</span>
           ${user.followed_by ? '<span class="xur-chip">Follows you</span>' : ""}
           <span class="xur-chip">${escapeHtml(formatDays(user.daysInactive))}</span>
         </div>
@@ -869,6 +1131,20 @@ function renderUserRows(users) {
       ${actionBtn}
     </div>`;
   }).join("");
+}
+
+function hasMoreFollowingPages() {
+  return Boolean(runtimeState.nextCursor && runtimeState.nextCursor !== "0" && runtimeState.nextCursor !== "-1");
+}
+
+function renderPreviewBody(users) {
+  if (!users.length) {
+    return '<div class="xur-results-empty">No users match the current filters.</div>';
+  }
+  const truncatedNote = users.length > 100
+    ? `<div class="xur-results-empty">Showing first 100 of ${escapeHtml(formatCount(users.length))} matched accounts.</div>`
+    : "";
+  return `${renderUserRows(users.slice(0, 100))}${truncatedNote}`;
 }
 
 function renderSettingsTab() {
@@ -1004,6 +1280,7 @@ function renderSettingsTab() {
 }
 
 async function renderPanel() {
+  const seq = ++renderSeq;
   ensureStyles();
 
   if (!ui.root) {
@@ -1016,14 +1293,19 @@ async function renderPanel() {
   const prevScroll = ui.root?.querySelector(".xur-preview-wrap")?.scrollTop ?? 0;
 
   const settings = await getStorage(UNFOLLOW_KEY, UNFOLLOW_DEFAULTS);
-  const followerLimit = Number(settings.followerLimit ?? 5000);
+  if (seq !== renderSeq || !ui.root) return { ok: false, stale: true };
+
+  const followerLimit = normalizeNonNegativeInt(settings.followerLimit, 5000);
+  const inactiveDays = normalizeNonNegativeInt(settings.inactiveDays, 0);
   const viewedHandle = extractHandleFromPath();
   const activeTab = runtimeState.activeTab === "settings" ? "settings" : "unfollow";
   const users = runtimeState.filteredUsers;
   const hasLoaded = runtimeState.unfollowUsers.length > 0;
-  const inactivePreset = getInactivePreset(Number(settings.inactiveDays || 0));
-  const followerPreset = getFollowerPreset(Number(followerLimit || 0));
-  const speedPreset = String(settings.unfollowAllSpeed || "slow");
+  const hasMore = hasMoreFollowingPages();
+  const inactivePreset = getInactivePreset(inactiveDays);
+  const followerPreset = getFollowerPreset(followerLimit);
+  const speedPreset = SPEED_DELAYS[settings.unfollowAllSpeed] ? String(settings.unfollowAllSpeed) : "slow";
+  const pendingCount = users.filter((u) => !runtimeState.unfollowedSet.has(u.screen_name)).length;
 
   let bodyContent = "";
 
@@ -1047,10 +1329,25 @@ async function renderPanel() {
       </div>
     `;
   } else {
+    let primaryActionHtml = "";
+    if (runtimeState.running) {
+      primaryActionHtml = '<button class="xur-btn xur-btn-stop xur-btn-unfollow-all" data-stop="1">Stop</button>';
+    } else if (runtimeState.confirmBatch) {
+      primaryActionHtml = `
+        <button class="xur-btn-cancel" data-batch-cancel="1">Cancel</button>
+        <button class="xur-btn xur-btn-danger xur-btn-unfollow-all" data-batch-confirm="1" ${pendingCount === 0 ? "disabled" : ""}>Confirm (${escapeHtml(formatCount(pendingCount))})</button>
+      `;
+    } else {
+      primaryActionHtml = `<button class="xur-btn xur-btn-danger xur-btn-unfollow-all" data-batch="1" ${pendingCount === 0 ? "disabled" : ""}>Unfollow All</button>`;
+    }
+
     bodyContent = `
       <div class="xur-stats">
-        <span class="xur-stat-item"><span class="xur-stat-val">${formatCount(runtimeState.unfollowUsers.length)}</span> Following</span>
-        <span class="xur-stat-item"><span class="xur-stat-val">${formatCount(users.length)}</span> Selected</span>
+        <div class="xur-stats-left">
+          <span class="xur-stat-item"><span class="xur-stat-val" data-stat="following">${escapeHtml(formatCount(runtimeState.unfollowUsers.length))}${hasMore ? "+" : ""}</span> Following</span>
+          <span class="xur-stat-item"><span class="xur-stat-val" data-stat="selected">${escapeHtml(formatCount(users.length))}</span> Selected</span>
+        </div>
+        ${hasMore ? `<button type="button" class="xur-btn-load-more" data-load-more="1" ${runtimeState.loadingMore || runtimeState.running ? "disabled" : ""}>${runtimeState.loadingMore ? '<span class="xsw-x-spinner" style="width:12px;height:12px"></span>Loading…' : "Load more"}</button>` : ""}
       </div>
 
       <div class="xur-card">
@@ -1069,8 +1366,21 @@ async function renderPanel() {
             ${renderChoiceButton("inactive", "custom", "Custom", inactivePreset)}
           </div>
           ${inactivePreset === "custom" ? `<label class="xur-field xur-inline-input">
-            <input id="xur-days" type="number" value="${Number(settings.inactiveDays || 0)}" placeholder="Custom days" />
+            <input id="xur-days" type="number" min="0" step="1" value="${escapeHtml(inactiveDays)}" placeholder="Custom days" />
           </label>` : ""}
+        </div>
+      </div>
+
+      <div class="xur-card">
+        <div class="xur-toggle-row">
+          <div class="xur-toggle-left">
+            <svg class="xur-card-head-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 100 20 10 10 0 000-20zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/></svg>
+            <div class="xsw-toggle-text">
+              <span>Include unknown activity</span>
+              <span class="xsw-toggle-desc">Include accounts with no visible post date</span>
+            </div>
+          </div>
+          <button type="button" class="xur-switch ${settings.includeUnknownActivity ? "xur-switch-on" : ""}" id="xur-unknown-activity-switch" aria-pressed="${settings.includeUnknownActivity ? "true" : "false"}"></button>
         </div>
       </div>
 
@@ -1089,7 +1399,7 @@ async function renderPanel() {
             ${renderChoiceButton("followers", "custom", "Custom", followerPreset)}
           </div>
           ${followerPreset === "custom" ? `<label class="xur-field xur-inline-input">
-            <input id="xur-follower-limit" type="number" value="${Number(followerLimit || 0)}" placeholder="Custom limit" />
+            <input id="xur-follower-limit" type="number" min="0" step="1" value="${escapeHtml(followerLimit)}" placeholder="Custom limit" />
           </label>` : ""}
         </div>
       </div>
@@ -1116,7 +1426,7 @@ async function renderPanel() {
             <svg class="xur-card-head-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l7 4v6c0 5.25-3.4 9.74-7 11-3.6-1.26-7-5.75-7-11V6l7-4z"/></svg>
             Protect Follow-back
           </div>
-          <button class="xur-switch ${settings.protectFollowBack ? "xur-switch-on" : ""}" id="xur-protect-switch" aria-pressed="${settings.protectFollowBack ? "true" : "false"}"></button>
+          <button type="button" class="xur-switch ${settings.protectFollowBack ? "xur-switch-on" : ""}" id="xur-protect-switch" aria-pressed="${settings.protectFollowBack ? "true" : "false"}"></button>
         </div>
       </div>
 
@@ -1135,14 +1445,14 @@ async function renderPanel() {
       </div>
 
       <div class="xur-footer">
-        <div class="xur-footer-count"><span>${formatCount(users.length)}</span> users selected</div>
+        <div class="xur-footer-count" data-stat="footer-count"><span>${escapeHtml(formatCount(users.length))}</span> users selected</div>
+        ${runtimeState.confirmBatch && speedPreset === "fast" ? '<div class="xur-confirm-note">Fast mode increases rate-limit risk on X.</div>' : ""}
         <div class="xur-footer-actions">
+          ${runtimeState.confirmBatch ? "" : `
           <button class="xur-btn-preview ${runtimeState.previewLoading ? "xur-btn-loading" : ""}" data-preview="1" ${runtimeState.previewLoading ? "disabled" : ""}>
             ${runtimeState.previewLoading ? '<span class="xsw-x-spinner" style="width:16px;height:16px"></span>Loading...' : '<svg class="xur-btn-preview-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/></svg>Preview'}
-          </button>
-          ${runtimeState.running
-            ? '<button class="xur-btn xur-btn-stop xur-btn-unfollow-all" data-stop="1">Stop</button>'
-            : '<button class="xur-btn xur-btn-danger xur-btn-unfollow-all" data-batch="1">Unfollow All</button>'}
+          </button>`}
+          ${primaryActionHtml}
         </div>
       </div>
 
@@ -1151,9 +1461,9 @@ async function renderPanel() {
           <div class="xur-list-wrap">
             <div class="xur-list-head">
               <span>Preview</span>
-              <span class="xur-list-meta">${runtimeState.message}</span>
+              <span class="xur-list-meta" data-stat="status-message">${escapeHtml(runtimeState.message)}</span>
             </div>
-            <div class="xur-list">${users.length ? renderUserRows(users.slice(0, 100)) : '<div class="xur-results-empty">No users match the current filters.</div>'}</div>
+            <div class="xur-list" data-stat="preview-list">${renderPreviewBody(users)}</div>
           </div>
         </div>` : ""}
     `;
@@ -1191,6 +1501,7 @@ async function renderPanel() {
       const targetTab = tabBtn.getAttribute("data-panel-tab");
       if (!targetTab || targetTab === runtimeState.activeTab) return;
       runtimeState.activeTab = targetTab;
+      runtimeState.confirmBatch = false;
       await renderPanel();
     });
   });
@@ -1212,46 +1523,56 @@ async function renderPanel() {
   });
 
   ui.root.querySelector("[data-batch='1']")?.addEventListener("click", async () => {
-    await applyFiltersAndRender();
+    if (runtimeState.running) return;
+    await saveFiltersAndUpdateInPlace(false);
+    const readyCount = runtimeState.filteredUsers.filter((u) => !runtimeState.unfollowedSet.has(u.screen_name)).length;
+    if (readyCount === 0) return;
+    runtimeState.confirmBatch = true;
+    await renderPanel();
+  });
+
+  ui.root.querySelector("[data-batch-cancel='1']")?.addEventListener("click", async () => {
+    runtimeState.confirmBatch = false;
+    await renderPanel();
+  });
+
+  ui.root.querySelector("[data-batch-confirm='1']")?.addEventListener("click", async () => {
+    runtimeState.confirmBatch = false;
+    await saveFiltersAndUpdateInPlace(false);
     await runBatch();
   });
 
   ui.root.querySelector("[data-stop='1']")?.addEventListener("click", () => {
     runtimeState.stopRequested = true;
     runtimeState.message = "Stopping…";
-    renderPanel();
+    updateStatusMessageInPlace();
+    if (!isPanelInputFocused()) {
+      renderPanel();
+    }
   });
 
   ui.root.querySelector("[data-preview='1']")?.addEventListener("click", async () => {
     if (runtimeState.previewLoading) return;
+    runtimeState.confirmBatch = false;
     runtimeState.previewLoading = true;
     await renderPanel();
 
-    // Yield control to the browser so the UI can paint the spinning state
     await new Promise((resolve) => requestAnimationFrame(resolve));
-
-    // Apply filters and prepare rendering in "real time"
-    const current = await getStorage(UNFOLLOW_KEY, UNFOLLOW_DEFAULTS);
-    const customDaysInput = ui.root.querySelector("#xur-days");
-    const inactiveDaysVal = customDaysInput ? (customDaysInput.value === "" ? 30 : Number(customDaysInput.value)) : (current.inactiveDays ?? 30);
-    const settings = {
-      ...current,
-      followerLimit: Number(ui.root.querySelector("#xur-follower-limit")?.value ?? current.followerLimit ?? 0),
-      inactiveDays: inactiveDaysVal,
-      protectedAccounts: String(ui.root.querySelector("#xur-protected")?.value ?? current.protectedAccounts ?? "")
-    };
-    runtimeState.filteredUsers = filterUnfollowUsers(runtimeState.unfollowUsers, settings);
-    runtimeState.target = runtimeState.filteredUsers.length;
-    runtimeState.message = `Filtered ${runtimeState.filteredUsers.length} accounts.`;
+    await saveFiltersAndUpdateInPlace(false);
 
     runtimeState.previewLoading = false;
     runtimeState.previewOpen = !runtimeState.previewOpen;
     await renderPanel();
   });
+
   ui.root.querySelectorAll("[data-load]").forEach((button) => {
     button.addEventListener("click", async () => {
       await loadUsersForPanel();
     });
+  });
+
+  ui.root.querySelector("[data-load-more='1']")?.addEventListener("click", async () => {
+    await loadMoreUsersForPanel();
   });
 
   ui.root.querySelectorAll("[data-choice-group]").forEach((button) => {
@@ -1264,6 +1585,7 @@ async function renderPanel() {
         }
         return;
       }
+      runtimeState.confirmBatch = false;
       const next = { ...await getStorage(UNFOLLOW_KEY, UNFOLLOW_DEFAULTS) };
       if (group === "inactive") {
         if (value === "off") next.inactiveDays = 0;
@@ -1271,7 +1593,7 @@ async function renderPanel() {
         if (value === "30d") next.inactiveDays = 30;
         if (value === "90d") next.inactiveDays = 90;
         if (value === "custom") {
-          const cur = Number(next.inactiveDays || 0);
+          const cur = normalizeNonNegativeInt(next.inactiveDays, 0);
           if ([0, 7, 30, 90].includes(cur)) next.inactiveDays = 14;
         }
       }
@@ -1280,11 +1602,11 @@ async function renderPanel() {
         if (value === "lt1k") next.followerLimit = 1000;
         if (value === "lt5k") next.followerLimit = 5000;
         if (value === "custom") {
-          const cur = Number(next.followerLimit || 0);
+          const cur = normalizeNonNegativeInt(next.followerLimit, 0);
           if ([0, 1000, 5000].includes(cur)) next.followerLimit = 2000;
         }
       }
-      if (group === "speed") {
+      if (group === "speed" && value && SPEED_DELAYS[value]) {
         next.unfollowAllSpeed = value;
       }
       await setStorage(UNFOLLOW_KEY, next);
@@ -1296,6 +1618,7 @@ async function renderPanel() {
   });
 
   ui.root.querySelector("#xur-protect-switch")?.addEventListener("click", async () => {
+    runtimeState.confirmBatch = false;
     const next = { ...await getStorage(UNFOLLOW_KEY, UNFOLLOW_DEFAULTS) };
     next.protectFollowBack = !next.protectFollowBack;
     await setStorage(UNFOLLOW_KEY, next);
@@ -1305,11 +1628,41 @@ async function renderPanel() {
     await renderPanel();
   });
 
-  ui.root.querySelectorAll("#xur-days,#xur-follower-limit,#xur-protected").forEach((input) => {
-    input.addEventListener("change", () => applyFiltersAndRender());
-    input.addEventListener("blur", () => applyFiltersAndRender());
+  ui.root.querySelector("#xur-unknown-activity-switch")?.addEventListener("click", async () => {
+    runtimeState.confirmBatch = false;
+    const next = { ...await getStorage(UNFOLLOW_KEY, UNFOLLOW_DEFAULTS) };
+    next.includeUnknownActivity = !next.includeUnknownActivity;
+    await setStorage(UNFOLLOW_KEY, next);
+    runtimeState.filteredUsers = filterUnfollowUsers(runtimeState.unfollowUsers, next);
+    runtimeState.target = runtimeState.filteredUsers.length;
+    runtimeState.message = `Filtered ${runtimeState.filteredUsers.length} accounts.`;
+    await renderPanel();
   });
 
+  ui.root.querySelectorAll("#xur-days,#xur-follower-limit,#xur-protected").forEach((input) => {
+    input.addEventListener("input", () => {
+      if (filterInputTimer !== null) clearTimeout(filterInputTimer);
+      filterInputTimer = setTimeout(() => {
+        filterInputTimer = null;
+        saveFiltersAndUpdateInPlace(true);
+      }, 180);
+    });
+    input.addEventListener("change", () => {
+      if (filterInputTimer !== null) {
+        clearTimeout(filterInputTimer);
+        filterInputTimer = null;
+      }
+      saveFiltersAndUpdateInPlace(true);
+    });
+  });
+
+  bindRowActionButtons();
+
+  return { ok: true, candidates: users.length };
+}
+
+function bindRowActionButtons() {
+  if (!ui.root) return;
   ui.root.querySelectorAll("[data-single]").forEach((button) => {
     button.addEventListener("click", async () => {
       const screenName = button.getAttribute("data-single");
@@ -1325,125 +1678,302 @@ async function renderPanel() {
       await runSingleFollow(screenName);
     });
   });
+}
 
-  return { ok: true, candidates: users.length };
+function isPanelInputFocused() {
+  const active = document.activeElement;
+  if (!active || !ui.root || !ui.root.contains(active)) return false;
+  const tag = active.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+function updateStatusMessageInPlace() {
+  const statusEl = ui.root?.querySelector("[data-stat='status-message']");
+  if (statusEl) {
+    statusEl.textContent = runtimeState.message;
+  }
+}
+
+function updateUnfollowCountsInPlace() {
+  if (!ui.root) return;
+  const hasMore = hasMoreFollowingPages();
+  const followingEl = ui.root.querySelector("[data-stat='following']");
+  if (followingEl) {
+    followingEl.textContent = `${formatCount(runtimeState.unfollowUsers.length)}${hasMore ? "+" : ""}`;
+  }
+  const selectedEl = ui.root.querySelector("[data-stat='selected']");
+  if (selectedEl) {
+    selectedEl.textContent = formatCount(runtimeState.filteredUsers.length);
+  }
+  const footerCountEl = ui.root.querySelector("[data-stat='footer-count']");
+  if (footerCountEl) {
+    footerCountEl.innerHTML = `<span>${escapeHtml(formatCount(runtimeState.filteredUsers.length))}</span> users selected`;
+  }
+  updateStatusMessageInPlace();
+
+  const pendingCount = runtimeState.filteredUsers.filter((u) => !runtimeState.unfollowedSet.has(u.screen_name)).length;
+  const batchBtn = ui.root.querySelector("[data-batch='1']");
+  if (batchBtn && !runtimeState.running) {
+    batchBtn.disabled = pendingCount === 0;
+  }
+  const confirmBtn = ui.root.querySelector("[data-batch-confirm='1']");
+  if (confirmBtn && !runtimeState.running) {
+    confirmBtn.disabled = pendingCount === 0;
+    confirmBtn.textContent = `Confirm (${formatCount(pendingCount)})`;
+  }
+
+  const previewListEl = ui.root.querySelector("[data-stat='preview-list']");
+  if (previewListEl) {
+    previewListEl.innerHTML = renderPreviewBody(runtimeState.filteredUsers);
+    bindRowActionButtons();
+  }
+}
+
+function resetConfirmFooterInPlace() {
+  const footerEl = ui.root?.querySelector(".xur-footer");
+  if (!footerEl) return;
+  const usersCount = runtimeState.filteredUsers.length;
+  const pendingCount = runtimeState.filteredUsers.filter((u) => !runtimeState.unfollowedSet.has(u.screen_name)).length;
+  footerEl.innerHTML = `
+    <div class="xur-footer-count" data-stat="footer-count"><span>${escapeHtml(formatCount(usersCount))}</span> users selected</div>
+    <div class="xur-footer-actions">
+      <button class="xur-btn-preview ${runtimeState.previewLoading ? "xur-btn-loading" : ""}" data-preview="1" ${runtimeState.previewLoading ? "disabled" : ""}>
+        ${runtimeState.previewLoading ? '<span class="xsw-x-spinner" style="width:16px;height:16px"></span>Loading...' : '<svg class="xur-btn-preview-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/></svg>Preview'}
+      </button>
+      ${runtimeState.running
+        ? '<button class="xur-btn xur-btn-stop xur-btn-unfollow-all" data-stop="1">Stop</button>'
+        : `<button class="xur-btn xur-btn-danger xur-btn-unfollow-all" data-batch="1" ${pendingCount === 0 ? "disabled" : ""}>Unfollow All</button>`}
+    </div>
+  `;
+  footerEl.querySelector("[data-preview='1']")?.addEventListener("click", async () => {
+    if (runtimeState.previewLoading) return;
+    runtimeState.confirmBatch = false;
+    runtimeState.previewLoading = true;
+    await renderPanel();
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    await saveFiltersAndUpdateInPlace(false);
+    runtimeState.previewLoading = false;
+    runtimeState.previewOpen = !runtimeState.previewOpen;
+    await renderPanel();
+  });
+  footerEl.querySelector("[data-batch='1']")?.addEventListener("click", async () => {
+    if (runtimeState.running) return;
+    await saveFiltersAndUpdateInPlace(false);
+    const readyCount = runtimeState.filteredUsers.filter((u) => !runtimeState.unfollowedSet.has(u.screen_name)).length;
+    if (readyCount === 0) return;
+    runtimeState.confirmBatch = true;
+    await renderPanel();
+  });
+  footerEl.querySelector("[data-stop='1']")?.addEventListener("click", () => {
+    runtimeState.stopRequested = true;
+    runtimeState.message = "Stopping…";
+    updateStatusMessageInPlace();
+    if (!isPanelInputFocused()) {
+      renderPanel();
+    }
+  });
 }
 
 // ─── Actions ─────────────────────────────────────────
 
-async function applyFiltersAndRender() {
+async function saveFiltersAndUpdateInPlace(updateMessage = true) {
   if (!ui.root) return;
+  const wasConfirming = runtimeState.confirmBatch;
+  runtimeState.confirmBatch = false;
+  if (wasConfirming) {
+    resetConfirmFooterInPlace();
+  }
   const current = await getStorage(UNFOLLOW_KEY, UNFOLLOW_DEFAULTS);
-  const customDaysInput = ui.root.querySelector("#xur-days");
-  const inactiveDaysVal = customDaysInput ? (customDaysInput.value === "" ? 30 : Number(customDaysInput.value)) : (current.inactiveDays ?? 30);
+  const daysInput = ui.root.querySelector("#xur-days");
+  const followerInput = ui.root.querySelector("#xur-follower-limit");
+  const protectedInput = ui.root.querySelector("#xur-protected");
 
   const settings = {
     ...current,
-    followerLimit: Number(ui.root.querySelector("#xur-follower-limit")?.value ?? current.followerLimit ?? 0),
-    inactiveDays: inactiveDaysVal,
-    protectedAccounts: String(ui.root.querySelector("#xur-protected")?.value ?? current.protectedAccounts ?? "")
+    inactiveDays: daysInput ? normalizeNonNegativeInt(daysInput.value, 0) : normalizeNonNegativeInt(current.inactiveDays, 0),
+    followerLimit: followerInput ? normalizeNonNegativeInt(followerInput.value, 0) : normalizeNonNegativeInt(current.followerLimit, 0),
+    protectedAccounts: protectedInput ? String(protectedInput.value) : String(current.protectedAccounts ?? "")
   };
   await setStorage(UNFOLLOW_KEY, settings);
   runtimeState.filteredUsers = filterUnfollowUsers(runtimeState.unfollowUsers, settings);
   runtimeState.target = runtimeState.filteredUsers.length;
-  runtimeState.message = `Filtered ${runtimeState.filteredUsers.length} accounts.`;
+  if (updateMessage) {
+    runtimeState.message = `Filtered ${runtimeState.filteredUsers.length} accounts.`;
+  }
+  updateUnfollowCountsInPlace();
+}
+
+async function applyFiltersAndRender() {
+  if (!ui.root) return;
+  await saveFiltersAndUpdateInPlace(true);
   await renderPanel();
 }
 
 async function loadUsersForPanel() {
   if (runtimeState.loadingUsers) return;
+  runtimeState.confirmBatch = false;
   runtimeState.loadingUsers = true;
   runtimeState.message = "Loading following...";
-  await renderPanel();
+  if (ui.root) await renderPanel();
 
   try {
     await ensureMyHandle();
     if (!runtimeState.myHandle) {
       throw new Error("Could not detect your account. Please open your X profile page first.");
     }
-    const result = await loadFollowingPages(runtimeState.myHandle, { maxPages: 10 });
+    const result = await loadFollowingPages(runtimeState.myHandle, { maxPages: 10, startCursor: "-1" });
     runtimeState.unfollowUsers = result.users;
     const settings = await getStorage(UNFOLLOW_KEY, UNFOLLOW_DEFAULTS);
     runtimeState.filteredUsers = filterUnfollowUsers(result.users, settings);
     runtimeState.nextCursor = result.nextCursor;
     runtimeState.target = runtimeState.filteredUsers.length;
-    runtimeState.message = `Loaded ${result.users.length} accounts from ${result.pagesLoaded} page(s).`;
+    const moreText = hasMoreFollowingPages() ? " (more available)" : "";
+    runtimeState.message = `Loaded ${result.users.length} accounts from ${result.pagesLoaded} page(s)${moreText}.`;
   } catch (error) {
     runtimeState.message = String(error?.message || error || "Failed to load following.");
   } finally {
     runtimeState.loadingUsers = false;
-    await renderPanel();
+    if (ui.root) await renderPanel();
+  }
+}
+
+async function loadMoreUsersForPanel() {
+  if (runtimeState.loadingMore || runtimeState.loadingUsers || runtimeState.running) return;
+  if (!hasMoreFollowingPages()) return;
+  runtimeState.confirmBatch = false;
+  runtimeState.loadingMore = true;
+  runtimeState.message = "Loading more following...";
+  if (ui.root) await renderPanel();
+
+  try {
+    await ensureMyHandle();
+    if (!runtimeState.myHandle) {
+      throw new Error("Could not detect your account. Please open your X profile page first.");
+    }
+    const result = await loadFollowingPages(runtimeState.myHandle, {
+      maxPages: 5,
+      startCursor: runtimeState.nextCursor,
+      existingUsers: runtimeState.unfollowUsers
+    });
+    runtimeState.unfollowUsers = result.users;
+    const settings = await getStorage(UNFOLLOW_KEY, UNFOLLOW_DEFAULTS);
+    runtimeState.filteredUsers = filterUnfollowUsers(result.users, settings);
+    runtimeState.nextCursor = result.nextCursor;
+    runtimeState.target = runtimeState.filteredUsers.length;
+    const moreText = hasMoreFollowingPages() ? " (more available)" : "";
+    runtimeState.message = `Loaded ${result.users.length} total accounts${moreText}.`;
+  } catch (error) {
+    runtimeState.message = String(error?.message || error || "Failed to load more following.");
+  } finally {
+    runtimeState.loadingMore = false;
+    if (ui.root) await renderPanel();
   }
 }
 
 async function runSingleAction(screenName) {
-  if (!screenName) return;
+  if (!screenName || runtimeState.running || runtimeState.busyHandles.has(screenName)) return;
+  runtimeState.busyHandles.add(screenName);
   runtimeState.message = `Unfollowing @${screenName}...`;
-  await renderPanel();
+  if (ui.root) await renderPanel();
 
   try {
     await unfollowUser(screenName);
     runtimeState.count += 1;
     runtimeState.unfollowedSet.add(screenName);
     runtimeState.message = `Unfollowed @${screenName}.`;
-    await applyFiltersAndRender();
   } catch (error) {
     runtimeState.message = String(error?.message || error);
-    await renderPanel();
+  } finally {
+    runtimeState.busyHandles.delete(screenName);
+    if (ui.root) await renderPanel();
   }
 }
 
 async function runSingleFollow(screenName) {
-  if (!screenName) return;
+  if (!screenName || runtimeState.running || runtimeState.busyHandles.has(screenName)) return;
+  runtimeState.busyHandles.add(screenName);
   runtimeState.message = `Following @${screenName}...`;
-  await renderPanel();
+  if (ui.root) await renderPanel();
 
   try {
     await followUser(screenName);
     runtimeState.unfollowedSet.delete(screenName);
     runtimeState.message = `Followed @${screenName}.`;
-    await applyFiltersAndRender();
   } catch (error) {
     runtimeState.message = String(error?.message || error);
-    await renderPanel();
+  } finally {
+    runtimeState.busyHandles.delete(screenName);
+    if (ui.root) await renderPanel();
   }
 }
 
 async function runBatch() {
   if (runtimeState.running) return;
 
+  const targetCount = runtimeState.filteredUsers.filter((u) => !runtimeState.unfollowedSet.has(u.screen_name)).length;
+  if (targetCount === 0) {
+    runtimeState.target = 0;
+    runtimeState.confirmBatch = false;
+    runtimeState.message = "No pending accounts to unfollow.";
+    if (ui.root) await renderPanel();
+    return;
+  }
+
   runtimeState.running = true;
   runtimeState.stopRequested = false;
+  runtimeState.confirmBatch = false;
   runtimeState.count = 0;
-  runtimeState.target = runtimeState.filteredUsers.filter((u) => !runtimeState.unfollowedSet.has(u.screen_name)).length;
+  runtimeState.target = targetCount;
 
   const settings = await getStorage(UNFOLLOW_KEY, UNFOLLOW_DEFAULTS);
-  const speed = settings.unfollowAllSpeed;
+  const speed = SPEED_DELAYS[settings.unfollowAllSpeed] ? settings.unfollowAllSpeed : "slow";
+  let stopError = "";
 
   for (const user of [...runtimeState.filteredUsers]) {
     if (runtimeState.stopRequested) break;
     if (runtimeState.unfollowedSet.has(user.screen_name)) continue;
 
     runtimeState.message = `Unfollowing @${user.screen_name} (${runtimeState.count + 1}/${runtimeState.target})`;
-    await renderPanel();
+    if (ui.root) {
+      if (isPanelInputFocused()) {
+        updateStatusMessageInPlace();
+      } else {
+        await renderPanel();
+      }
+    }
 
     try {
       await unfollowUser(user.screen_name);
       runtimeState.unfollowedSet.add(user.screen_name);
       runtimeState.count += 1;
+      if (ui.root) {
+        updateUnfollowCountsInPlace();
+      }
     } catch (error) {
-      runtimeState.message = `Stopped on @${user.screen_name}: ${String(error?.message || error)}`;
+      stopError = `Stopped on @${user.screen_name}: ${String(error?.message || error)}`;
       break;
     }
 
-    await applyFiltersAndRender();
-    await sleep(getDelay(speed));
+    if (runtimeState.stopRequested) break;
+    await interruptibleSleep(getDelay(speed));
   }
 
+  const wasStopped = runtimeState.stopRequested;
   runtimeState.running = false;
   runtimeState.stopRequested = false;
-  runtimeState.message = `Finished ${runtimeState.count}/${runtimeState.target}.`;
-  await renderPanel();
+  runtimeState.message = stopError
+    ? stopError
+    : (wasStopped
+      ? `Stopped at ${runtimeState.count}/${runtimeState.target}.`
+      : `Finished ${runtimeState.count}/${runtimeState.target}.`);
+
+  if (ui.root) {
+    if (isPanelInputFocused()) {
+      updateUnfollowCountsInPlace();
+    } else {
+      await renderPanel();
+    }
+  }
 }
 
 // ─── Bootstrap ───────────────────────────────────────
@@ -1457,9 +1987,10 @@ function ensureAnchor() {
   }
 
   const handle = runtimeState.myHandle || runtimeState.currentHandle;
+  const safeHandle = isValidHandle(handle) ? handle : "";
   const isNotTab = (el) => el && !el.closest('[role="tablist"]') && el.getAttribute("role") !== "tab";
   const followingCandidates = [
-    ...(handle ? document.querySelectorAll(`a[href="/${handle}/following" i]`) : []),
+    ...(safeHandle ? document.querySelectorAll(`a[href="/${safeHandle}/following" i]`) : []),
     ...document.querySelectorAll('main a[href$="/following" i], [data-testid="primaryColumn"] a[href$="/following" i]')
   ];
   const followingLink = followingCandidates.find(isNotTab) || null;
@@ -1502,8 +2033,13 @@ function ensureAnchor() {
 }
 
 let lastSeenPathname = "";
+let contextInitialized = false;
 
 async function refreshContext() {
+  if (!isExtensionValid()) return;
+  if (document.hidden && contextInitialized) return;
+  contextInitialized = true;
+
   runtimeState.currentHandle = extractHandleFromPath();
   await ensureMyHandle();
   if (!runtimeState.authToken || !runtimeState.csrfToken) {
@@ -1512,9 +2048,15 @@ async function refreshContext() {
   ensureAnchor();
   if (window.location.pathname !== lastSeenPathname) {
     lastSeenPathname = window.location.pathname;
-    requestViewsSnapshot();
-    scheduleTimelineScan();
-    setTimeout(scheduleTimelineScan, 450);
+    if (shouldInjectHomeTimeline()) {
+      requestViewsSnapshot();
+      scheduleTimelineScan();
+      setTimeout(() => {
+        if (isExtensionValid()) scheduleTimelineScan();
+      }, 450);
+    } else if (hasInjectedHomeUi) {
+      clearHomeTimelineInjections();
+    }
   }
 }
 
@@ -1585,10 +2127,54 @@ function getToastStack() {
   return stack;
 }
 
+function restoreBlockedTweet(tweetEl) {
+  if (!tweetEl) return;
+  const s = tweetEl._xswOrigStyle;
+  if (s) {
+    tweetEl.style.display = s.display || "";
+    tweetEl.style.opacity = s.opacity || "";
+    tweetEl.style.maxHeight = s.maxHeight || "";
+    tweetEl.style.overflow = s.overflow || "";
+    tweetEl.style.padding = s.padding || "";
+    tweetEl.style.margin = s.margin || "";
+    tweetEl.style.transition = s.transition || "";
+    delete tweetEl._xswOrigStyle;
+  } else {
+    tweetEl.style.display = "";
+  }
+  delete tweetEl.dataset.xswBlockedUser;
+  const blockBtn = tweetEl.querySelector(".xsw-block-btn");
+  if (blockBtn) {
+    blockBtn.disabled = false;
+    blockBtn.style.opacity = "";
+  }
+}
+
 function dismissToast(toast, tweetEl) {
   toast.classList.remove("xsw-show");
-  if (tweetEl) setTimeout(() => tweetEl.remove(), 300);
+  if (tweetEl && tweetEl.dataset.xswBlockedUser) {
+    setTimeout(() => {
+      if (tweetEl.dataset.xswBlockedUser) {
+        tweetEl.style.display = "none";
+      }
+    }, 300);
+  }
   setTimeout(() => toast.remove(), 300);
+}
+
+function showErrorToast(message) {
+  const stack = getToastStack();
+  const toast = document.createElement("div");
+  toast.className = "xsw-blocked-toast";
+  const label = document.createElement("span");
+  label.textContent = message;
+  toast.appendChild(label);
+  stack.appendChild(toast);
+  requestAnimationFrame(() => toast.classList.add("xsw-show"));
+  setTimeout(() => {
+    toast.classList.remove("xsw-show");
+    setTimeout(() => toast.remove(), 300);
+  }, 3500);
 }
 
 function showBlockedToast(screenName, tweetEl) {
@@ -1605,12 +2191,15 @@ function showBlockedToast(screenName, tweetEl) {
   undoBtn.className = "xsw-undo-btn";
   undoBtn.textContent = "Undo";
   undoBtn.addEventListener("click", async () => {
+    clearTimeout(toast._timer);
+    toast._timer = null;
     undoBtn.disabled = true;
     undoBtn.textContent = "...";
     try {
       await unblockUser(screenName);
-      if (tweetEl && tweetEl._xswOrigStyle) {
-        const s = tweetEl._xswOrigStyle;
+      if (tweetEl && tweetEl.dataset.xswBlockedUser === screenName.toLowerCase()) {
+        const s = tweetEl._xswOrigStyle || {};
+        tweetEl.style.display = s.display || "";
         Object.assign(tweetEl.style, { transition: "opacity .3s, max-height .5s", opacity: "0", maxHeight: "0" });
         requestAnimationFrame(() => {
           tweetEl.style.opacity = s.opacity || "";
@@ -1618,19 +2207,23 @@ function showBlockedToast(screenName, tweetEl) {
           tweetEl.style.overflow = s.overflow || "";
           tweetEl.style.padding = s.padding || "";
           tweetEl.style.margin = s.margin || "";
-          setTimeout(() => { tweetEl.style.transition = s.transition || ""; }, 500);
+          setTimeout(() => {
+            tweetEl.style.transition = s.transition || "";
+          }, 500);
         });
         delete tweetEl._xswOrigStyle;
+        delete tweetEl.dataset.xswBlockedUser;
         const blockBtn = tweetEl.querySelector(".xsw-block-btn");
         if (blockBtn) { blockBtn.disabled = false; blockBtn.style.opacity = ""; }
       }
       label.textContent = `Unblocked @${screenName}`;
       undoBtn.remove();
-      clearTimeout(toast._timer);
       toast._timer = setTimeout(() => { toast.classList.remove("xsw-show"); setTimeout(() => toast.remove(), 300); }, 1500);
-    } catch {
+    } catch (err) {
       undoBtn.disabled = false;
       undoBtn.textContent = "Undo";
+      showErrorToast(`Failed to unblock @${screenName}: ${String(err?.message || err)}`);
+      toast._timer = setTimeout(() => dismissToast(toast, tweetEl), 5000);
     }
   });
   toast.appendChild(undoBtn);
@@ -1650,6 +2243,10 @@ function closeListPopover() {
   }
   if (activeListPopover.onKeyDown) {
     document.removeEventListener("keydown", activeListPopover.onKeyDown, true);
+  }
+  if (activeListPopover.onScrollOrResize) {
+    window.removeEventListener("scroll", activeListPopover.onScrollOrResize, true);
+    window.removeEventListener("resize", activeListPopover.onScrollOrResize);
   }
   activeListPopover = null;
 }
@@ -1684,16 +2281,31 @@ function syncThemeClasses() {
 }
 
 function positionListPopover(popover, anchorBtn) {
+  if (!anchorBtn?.isConnected) {
+    closeListPopover();
+    return false;
+  }
   const rect = anchorBtn.getBoundingClientRect();
-  const popWidth = 300;
+  if (
+    rect.bottom < 0 ||
+    rect.top > window.innerHeight ||
+    rect.right < 0 ||
+    rect.left > window.innerWidth
+  ) {
+    closeListPopover();
+    return false;
+  }
+  const popWidth = Math.min(304, Math.max(200, window.innerWidth - 16));
+  popover.style.width = `${popWidth}px`;
   const popHeight = popover.offsetHeight || 260;
-  const left = Math.min(Math.max(8, rect.left), window.innerWidth - popWidth - 8);
+  const left = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - popWidth - 8));
   let top = rect.bottom + 6;
   if (top + popHeight > window.innerHeight - 8 && rect.top - popHeight - 6 >= 8) {
     top = rect.top - popHeight - 6;
   }
   popover.style.left = `${Math.round(left)}px`;
   popover.style.top = `${Math.round(top)}px`;
+  return true;
 }
 
 async function openListPopover(screenName, anchorBtn) {
@@ -1720,10 +2332,21 @@ async function openListPopover(screenName, anchorBtn) {
   const onKeyDown = (e) => {
     if (e.key === "Escape") closeListPopover();
   };
+  const onScrollOrResize = (e) => {
+    if (e?.type === "scroll" && e.target && popover.contains(e.target)) return;
+    if (!isStale()) {
+      positionListPopover(popover, anchorBtn);
+    }
+  };
   document.addEventListener("mousedown", onDocClick, true);
   document.addEventListener("keydown", onKeyDown, true);
+  window.addEventListener("scroll", onScrollOrResize, true);
+  window.addEventListener("resize", onScrollOrResize);
 
-  activeListPopover = { el: popover, anchor: anchorBtn, onDocClick, onKeyDown };
+  const popoverRecord = { el: popover, anchor: anchorBtn, onDocClick, onKeyDown, onScrollOrResize };
+  activeListPopover = popoverRecord;
+
+  const isStale = () => activeListPopover !== popoverRecord || !popover.isConnected;
 
   const state = {
     loading: true,
@@ -1740,7 +2363,7 @@ async function openListPopover(screenName, anchorBtn) {
   const closeSvg = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.59 12L4.54 5.96l1.42-1.42L12 10.59l6.04-6.05 1.42 1.42L13.41 12l6.05 6.04-1.42 1.42L12 13.41l-6.04 6.05-1.42-1.42L10.59 12z"/></svg>`;
 
   const renderPopover = () => {
-    if (!activeListPopover || activeListPopover.el !== popover) return;
+    if (isStale()) return;
     let bodyHtml = "";
     if (state.loading) {
       bodyHtml = `<div class="xsw-list-pop-msg"><span class="xsw-x-spinner"></span></div>`;
@@ -1758,7 +2381,7 @@ async function openListPopover(screenName, anchorBtn) {
                 <span class="xsw-list-pop-name">${escapeHtml(list.name)}</span>
                 ${list.mode === "private" ? lockSvg : ""}
               </span>
-              <span class="xsw-list-pop-meta">${formatCount(list.member_count)} members</span>
+              <span class="xsw-list-pop-meta">${escapeHtml(formatCount(list.member_count))} members</span>
             </span>
             <span class="xsw-list-pop-check${checked ? " checked" : ""}">${checkSvg}</span>
           </button>`;
@@ -1798,6 +2421,7 @@ async function openListPopover(screenName, anchorBtn) {
       itemBtn.addEventListener("click", async (e) => {
         e.preventDefault();
         e.stopPropagation();
+        if (isStale()) return;
         const listId = itemBtn.getAttribute("data-list-id");
         if (!listId || state.busyIds.has(listId)) return;
 
@@ -1809,9 +2433,11 @@ async function openListPopover(screenName, anchorBtn) {
         try {
           if (wasMember) {
             await removeUserFromList(listId, screenName);
+            if (isStale()) return;
             state.memberships.delete(listId);
           } else {
             await addUserToList(listId, screenName);
+            if (isStale()) return;
             state.memberships.add(listId);
           }
           const targetList = state.lists.find((l) => l.id === listId);
@@ -1819,31 +2445,36 @@ async function openListPopover(screenName, anchorBtn) {
             targetList.member_count = Math.max(0, targetList.member_count + (wasMember ? -1 : 1));
           }
         } catch (err) {
+          if (isStale()) return;
           state.error = String(err?.message || err || "Failed to update list");
         } finally {
           state.busyIds.delete(listId);
-          renderPopover();
+          if (!isStale()) renderPopover();
         }
       });
     });
   };
 
   const loadData = async (forceRefresh = false) => {
+    if (isStale()) return;
     state.loading = true;
     state.error = "";
     renderPopover();
     try {
+      await ensureMyHandle();
       const [lists, memberships] = await Promise.all([
         fetchOwnedLists(forceRefresh),
         fetchUserListMemberships(screenName)
       ]);
+      if (isStale()) return;
       state.lists = lists;
       state.memberships = memberships;
     } catch (err) {
+      if (isStale()) return;
       state.error = String(err?.message || err || "Failed to load lists");
     } finally {
       state.loading = false;
-      renderPopover();
+      if (!isStale()) renderPopover();
     }
   };
 
@@ -1877,21 +2508,41 @@ function createBlockButton(screenName) {
     blockBtn.style.opacity = "0.4";
     try {
       await blockUser(screenName);
+      if (setMutualStatus(screenName, false)) {
+        scheduleTimelineScan();
+      }
       const article = blockBtn.closest('[data-testid="tweet"]')
         || blockBtn.closest('div[role="link"][data-href*="/status/"]')
         || blockBtn.closest("article");
       if (article) {
-        article._xswOrigStyle = { transition: article.style.transition, opacity: article.style.opacity, maxHeight: article.style.maxHeight, overflow: article.style.overflow, padding: article.style.padding, margin: article.style.margin };
+        article._xswOrigStyle = {
+          display: article.style.display,
+          transition: article.style.transition,
+          opacity: article.style.opacity,
+          maxHeight: article.style.maxHeight,
+          overflow: article.style.overflow,
+          padding: article.style.padding,
+          margin: article.style.margin
+        };
+        article.dataset.xswBlockedUser = screenName.toLowerCase();
         article.style.transition = "opacity .3s, max-height .3s";
         article.style.opacity = "0";
         article.style.maxHeight = article.offsetHeight + "px";
         article.style.overflow = "hidden";
-        setTimeout(() => { article.style.maxHeight = "0"; article.style.padding = "0"; article.style.margin = "0"; }, 300);
+        setTimeout(() => {
+          if (article.dataset.xswBlockedUser === screenName.toLowerCase()) {
+            article.style.maxHeight = "0";
+            article.style.padding = "0";
+            article.style.margin = "0";
+          }
+        }, 300);
       }
       showBlockedToast(screenName, article);
     } catch (error) {
       blockBtn.disabled = false;
       blockBtn.style.opacity = "";
+      const reason = String(error?.message || error || "Unknown error");
+      showErrorToast(`Failed to block @${screenName}: ${reason}`);
       console.warn("[XSweep] Block failed:", error);
     }
   });
@@ -2139,22 +2790,26 @@ function syncMutualBadgeInContainer(scopeEl, insertHost, insertAfterEl, screenNa
 
 function clearHomeTimelineInjections() {
   closeListPopover();
+  if (!hasInjectedHomeUi) return;
   document
     .querySelectorAll(
       ".xsw-avatar-actions, .xsw-inline-actions, .xsw-mutual-badge, .xsw-profile-list-btn, .xsw-block-btn, .xsw-list-btn, .xsw-views-wrap"
     )
     .forEach((el) => el.remove());
+  hasInjectedHomeUi = false;
 }
 
 function injectBlockButtons() {
   ensureStyles();
-  if (!isHomeTimelinePage()) {
+  if (!shouldInjectHomeTimeline()) {
     clearHomeTimelineInjections();
     return;
   }
   const preferBelowAvatar = uiSettings.actionPosition === "below-avatar";
   const anyTweetAction = uiSettings.showBlockButton || uiSettings.showListButton;
+  const sig = getEnabledActionsSignature();
   let hasMissingRelation = false;
+  let injectedAny = false;
 
   // 1a. Legacy tweets ([data-testid="tweet"] + [data-testid="User-Name"])
   const legacyTweets = document.querySelectorAll('[data-testid="tweet"]');
@@ -2170,6 +2825,7 @@ function injectBlockButtons() {
     }
 
     let handledMainAvatar = false;
+    let mainAuthorChecked = false;
     for (const userNameEl of userNameEls) {
       const profileLinks = [...userNameEl.querySelectorAll('a[href^="/"][role="link"]')].filter((a) => {
         const h = a.getAttribute("href") || "";
@@ -2181,21 +2837,54 @@ function injectBlockButtons() {
       if (!match) continue;
       const screenName = match[1];
       const lower = screenName.toLowerCase();
+      const isQuote = Boolean(userNameEl.closest('[data-testid="quoteTweet"]'));
 
-      if (uiSettings.showMutualBadge && !mutualUsersCache.has(lower) && lower !== runtimeState.myHandle) {
-        hasMissingRelation = true;
+      if (!isQuote && !mainAuthorChecked) {
+        mainAuthorChecked = true;
+        if (tweet.dataset.xswBlockedUser && tweet.dataset.xswBlockedUser !== lower) {
+          restoreBlockedTweet(tweet);
+        }
       }
-      const mutualTarget = resolveHorizontalTarget(nameLink, true);
-      if (mutualTarget) {
-        syncMutualBadgeInContainer(userNameEl, mutualTarget.host, mutualTarget.after, screenName, mutualTarget.fixRow);
+
+      if (uiSettings.showMutualBadge) {
+        if (!mutualUsersCache.has(lower) && lower !== runtimeState.myHandle) {
+          hasMissingRelation = true;
+        }
+        const existingBadge = userNameEl.querySelector(".xsw-mutual-badge");
+        const shouldShowMutual =
+          !(runtimeState.myHandle && lower === runtimeState.myHandle) &&
+          mutualUsersCache.get(lower) === true;
+        if (shouldShowMutual) {
+          injectedAny = true;
+          if (!existingBadge || existingBadge.dataset.xswMutualUser !== lower) {
+            const mutualTarget = resolveHorizontalTarget(nameLink, true);
+            if (mutualTarget) {
+              syncMutualBadgeInContainer(userNameEl, mutualTarget.host, mutualTarget.after, screenName, mutualTarget.fixRow);
+            }
+          }
+        } else if (existingBadge) {
+          existingBadge.remove();
+        }
       }
 
       if (!anyTweetAction) continue;
-
-      const isQuote = Boolean(userNameEl.closest('[data-testid="quoteTweet"]'));
+      const isOwnTweet = Boolean(runtimeState.myHandle && lower === runtimeState.myHandle);
+      if (!isOwnTweet) injectedAny = true;
 
       if (!isQuote && avatarHost && preferBelowAvatar && !handledMainAvatar) {
         handledMainAvatar = true;
+        const existingAvatar = avatarHost.avatarCol.querySelector(":scope > .xsw-avatar-actions");
+        if (
+          !isOwnTweet &&
+          existingAvatar &&
+          existingAvatar.dataset.xswUser === lower &&
+          existingAvatar.dataset.xswSig === sig &&
+          existingAvatar.previousElementSibling === avatarHost.avatarSlot
+        ) {
+          const expectedClass = `xsw-avatar-actions ${uiSettings.avatarLayout === "column" ? "xsw-layout-column" : "xsw-layout-row"}`;
+          if (existingAvatar.className !== expectedClass) existingAvatar.className = expectedClass;
+          continue;
+        }
         clearInlineActions(userNameEl);
         ensureAvatarActions(avatarHost.avatarSlot, avatarHost.avatarCol, screenName);
         continue;
@@ -2205,6 +2894,10 @@ function injectBlockButtons() {
         avatarHost.avatarCol.querySelector(":scope > .xsw-avatar-actions")?.remove();
       }
 
+      const existingInline = userNameEl.querySelector(".xsw-inline-actions");
+      if (!isOwnTweet && existingInline && existingInline.dataset.xswUser === lower && existingInline.dataset.xswSig === sig) {
+        continue;
+      }
       const lastLink = [...userNameEl.querySelectorAll('a[role="link"]')].pop();
       const inlineTarget = lastLink ? resolveHorizontalTarget(lastLink, false) : null;
       if (!inlineTarget) continue;
@@ -2227,6 +2920,7 @@ function injectBlockButtons() {
     }
 
     let handledMainAvatar = false;
+    let mainAuthorChecked = false;
     for (const group of headerGroups) {
       const profileLinks = [...group.querySelectorAll('a[href^="/"]')].filter((a) => {
         const h = a.getAttribute("href") || "";
@@ -2240,24 +2934,57 @@ function injectBlockButtons() {
       const screenName = match[1];
       const lower = screenName.toLowerCase();
 
-      if (uiSettings.showMutualBadge && !mutualUsersCache.has(lower) && lower !== runtimeState.myHandle) {
-        hasMissingRelation = true;
+      if (!mainAuthorChecked) {
+        mainAuthorChecked = true;
+        if (article.dataset.xswBlockedUser && article.dataset.xswBlockedUser !== lower) {
+          restoreBlockedTweet(article);
+        }
       }
-      // Option A: place mutual badge right after display name / verified badge inside the name span
-      const nameWrap = nameLink.parentElement;
-      if (nameWrap && nameWrap.tagName === "SPAN" && isHorizontalContainer(nameWrap)) {
-        syncMutualBadgeInContainer(group, nameWrap, null, screenName, false);
-      } else {
-        const mutualTarget = resolveHorizontalTarget(nameLink, true);
-        if (mutualTarget) {
-          syncMutualBadgeInContainer(group, mutualTarget.host, mutualTarget.after, screenName, mutualTarget.fixRow);
+
+      if (uiSettings.showMutualBadge) {
+        if (!mutualUsersCache.has(lower) && lower !== runtimeState.myHandle) {
+          hasMissingRelation = true;
+        }
+        const existingBadge = group.querySelector(".xsw-mutual-badge");
+        const shouldShowMutual =
+          !(runtimeState.myHandle && lower === runtimeState.myHandle) &&
+          mutualUsersCache.get(lower) === true;
+        if (shouldShowMutual) {
+          injectedAny = true;
+          if (!existingBadge || existingBadge.dataset.xswMutualUser !== lower) {
+            const nameWrap = nameLink.parentElement;
+            if (nameWrap && nameWrap.tagName === "SPAN" && isHorizontalContainer(nameWrap)) {
+              syncMutualBadgeInContainer(group, nameWrap, null, screenName, false);
+            } else {
+              const mutualTarget = resolveHorizontalTarget(nameLink, true);
+              if (mutualTarget) {
+                syncMutualBadgeInContainer(group, mutualTarget.host, mutualTarget.after, screenName, mutualTarget.fixRow);
+              }
+            }
+          }
+        } else if (existingBadge) {
+          existingBadge.remove();
         }
       }
 
       if (!anyTweetAction) continue;
+      const isOwnTweet = Boolean(runtimeState.myHandle && lower === runtimeState.myHandle);
+      if (!isOwnTweet) injectedAny = true;
 
       if (avatarHost && preferBelowAvatar && !handledMainAvatar) {
         handledMainAvatar = true;
+        const existingAvatar = avatarHost.avatarCol.querySelector(":scope > .xsw-avatar-actions");
+        if (
+          !isOwnTweet &&
+          existingAvatar &&
+          existingAvatar.dataset.xswUser === lower &&
+          existingAvatar.dataset.xswSig === sig &&
+          existingAvatar.previousElementSibling === avatarHost.avatarSlot
+        ) {
+          const expectedClass = `xsw-avatar-actions ${uiSettings.avatarLayout === "column" ? "xsw-layout-column" : "xsw-layout-row"}`;
+          if (existingAvatar.className !== expectedClass) existingAvatar.className = expectedClass;
+          continue;
+        }
         clearInlineActions(group);
         ensureAvatarActions(avatarHost.avatarSlot, avatarHost.avatarCol, screenName);
         continue;
@@ -2267,6 +2994,10 @@ function injectBlockButtons() {
         avatarHost.avatarCol.querySelector(":scope > .xsw-avatar-actions")?.remove();
       }
 
+      const existingInline = group.querySelector(".xsw-inline-actions");
+      if (!isOwnTweet && existingInline && existingInline.dataset.xswUser === lower && existingInline.dataset.xswSig === sig) {
+        continue;
+      }
       const target = findXWebInlineInsertTarget(group, anchorLink);
       if (!target) continue;
       const inlineTarget = isHorizontalContainer(target.parent)
@@ -2277,6 +3008,7 @@ function injectBlockButtons() {
     }
   }
 
+  if (injectedAny) hasInjectedHomeUi = true;
   if (hasMissingRelation) {
     requestViewsProbe([]);
   }
@@ -2287,7 +3019,7 @@ function injectBlockButtons() {
 const MAX_VIEWS_CACHE = 6000;
 const STATUS_HREF_RE = /^\/(?:[^/]+\/status|i\/web\/status)\/(\d{5,25})(?:$|[/?#])/;
 const STATUS_SUBPATH_IGNORE_RE = /\/status\/\d+\/(?:photo|video|analytics|quotes|likes|retweets|hidden)/;
-const ARIA_VIEWS_BEFORE_RE = /(\d[\d,.\u00a0\s]*)\s*([kKmMbB]|万|萬|亿|億|千)?\s*(?:views?|次观看|次查看|次觀看|次瀏覽|浏览|瀏覽|件の表示|表示|visualizaciones|vues|Mal angezeigt|Aufrufe|visualizações|visualizzazioni|görüntülenme|просмотр(?:ов|а)?)/i;
+const ARIA_VIEWS_BEFORE_RE = /(\d[\d,.\u00a0\s]*)\s*(Tsd\.?|mil|[kKmMbB]|万|萬|亿|億|千)?\s*(?:views?|次观看|次查看|次觀看|次瀏覽|浏览|瀏覽|件の表示|表示|visualizaciones|vues|Mal angezeigt|Aufrufe|visualizações|visualizzazioni|görüntülenme|просмотр(?:ов|а)?)/i;
 const ARIA_VIEWS_AFTER_RE = /조회\s*(\d[\d,.\u00a0\s]*)\s*([kKmMbB]|만|억|천)?/i;
 const NATIVE_VIEWS_ARIA_RE = /(?:view\s+post\s+analytics|post\s+analytics|\bviews?\b|查看帖子分析|帖子分析|次观看|次查看|次觀看|次瀏覽|件の表示|조회|visualizaciones|Aufrufe|visualizações|görüntülenme)/i;
 const BAR_CHART_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.75 21V3h2v18h-2zM18 21V8.5h2V21h-2zM4 21l.004-10h2L6 21H4zm9.248 0v-7h2v7h-2z"></path></svg>';
@@ -2366,9 +3098,11 @@ function parseViewsFromAriaLabel(label) {
   if (!label) return null;
   const match = label.match(ARIA_VIEWS_BEFORE_RE) || label.match(ARIA_VIEWS_AFTER_RE);
   if (!match) return null;
-  const suffix = String(match[2] || "").trim().toLowerCase();
+  const suffix = String(match[2] || "").trim().toLowerCase().replace(/\.$/, "");
   const multipliers = {
     k: 1e3,
+    tsd: 1e3,
+    mil: 1e3,
     m: 1e6,
     b: 1e9,
     千: 1e3,
@@ -2382,7 +3116,24 @@ function parseViewsFromAriaLabel(label) {
   };
   const mult = multipliers[suffix] || 1;
   if (mult > 1) {
-    const cleaned = match[1].replace(/[\s,\u00a0]/g, "");
+    let cleaned = match[1].trim().replace(/[\s\u00a0]/g, "");
+    const hasComma = cleaned.includes(",");
+    const hasDot = cleaned.includes(".");
+    if (hasComma && hasDot) {
+      // Whichever separator appears last is the decimal mark
+      if (cleaned.lastIndexOf(",") > cleaned.lastIndexOf(".")) {
+        cleaned = cleaned.replace(/\./g, "").replace(",", ".");
+      } else {
+        cleaned = cleaned.replace(/,/g, "");
+      }
+    } else if (hasComma) {
+      // European decimal comma (e.g. "1,5k" -> 1.5 * 1000 = 1500), unless clearly 3-digit grouping ("1,234k")
+      if (/^\d{1,3}(?:,\d{3})+$/.test(cleaned)) {
+        cleaned = cleaned.replace(/,/g, "");
+      } else {
+        cleaned = cleaned.replace(",", ".");
+      }
+    }
     const num = Number(cleaned);
     if (!Number.isFinite(num) || num < 0) return null;
     const scaled = Math.round(num * mult);
@@ -2539,26 +3290,6 @@ function hasNativeViewsButton(actionGroup) {
   return false;
 }
 
-function isFocalStatusTweet(article, tweetId, actionGroup) {
-  const pageStatusId = parseStatusIdFromHref(window.location.pathname);
-  if (!pageStatusId || !tweetId || tweetId !== pageStatusId) return false;
-
-  // New x-web focal tweet renders timestamp + views link with aria-current="page" above the action bar
-  if (article.querySelector(`a[aria-current="page"][href*="/status/${tweetId}"]`)) {
-    return true;
-  }
-  // Legacy focal tweet renders a dedicated analytics link outside the action bar
-  const analyticsOutside = article.querySelector('a[href$="/analytics"]');
-  if (analyticsOutside && !actionGroup.contains(analyticsOutside)) {
-    return true;
-  }
-  // New x-web focal tweet action bar omits the "-counts" id and shows bookmark counts inline
-  if (!String(actionGroup.id || "").endsWith("-counts") && article.querySelector('[data-engagement-action="bookmark"] .x-animated-count-visual')) {
-    return true;
-  }
-  return false;
-}
-
 function createViewsSlot(tweetId, count, themeClass) {
   const wrap = document.createElement("div");
   wrap.className = `min-w-0 flex-1 xsw-views-wrap ${themeClass}`;
@@ -2626,8 +3357,10 @@ function requestViewsProbe(missingIds) {
 
 function injectViewCounts() {
   ensureStyles();
-  if (!isHomeTimelinePage() || !uiSettings.showViewCounts) {
-    document.querySelectorAll(".xsw-views-wrap").forEach((el) => el.remove());
+  if (!shouldInjectHomeTimeline() || !uiSettings.showViewCounts) {
+    if (hasInjectedHomeUi) {
+      document.querySelectorAll(".xsw-views-wrap").forEach((el) => el.remove());
+    }
     return;
   }
   const candidates = document.querySelectorAll('article, [data-testid="tweet"], div[role="article"]');
@@ -2655,11 +3388,6 @@ function injectViewCounts() {
       continue;
     }
 
-    if (hasNativeViewsButton(actionGroup) || isFocalStatusTweet(node, tweetId, actionGroup)) {
-      if (existing) existing.remove();
-      continue;
-    }
-
     let count = tweetViewsCache.get(tweetId);
     if (count === undefined) {
       const ariaCount = parseViewsFromAriaLabel(actionGroup.getAttribute("aria-label"));
@@ -2667,6 +3395,29 @@ function injectViewCounts() {
         setTweetViewCount(tweetId, ariaCount);
         count = ariaCount;
       }
+    }
+
+    // Fast path: skip expensive layout checks when existing slot is already up to date
+    // and no native views/analytics control has appeared in the action bar
+    if (
+      existing &&
+      count !== undefined &&
+      existing.dataset.xswTweetId === tweetId &&
+      existing.dataset.xswCount === String(count) &&
+      existing.previousElementSibling === likeSlot &&
+      !actionGroup.querySelector('a[href$="/analytics"], svg use[href="#icon-bar-chart"], svg use[xlink\\:href="#icon-bar-chart"]')
+    ) {
+      const expectedClass = `min-w-0 flex-1 xsw-views-wrap ${themeClass}`;
+      if (existing.className !== expectedClass) {
+        existing.className = expectedClass;
+      }
+      hasInjectedHomeUi = true;
+      continue;
+    }
+
+    if (hasNativeViewsButton(actionGroup)) {
+      if (existing) existing.remove();
+      continue;
     }
 
     if (count === undefined) {
@@ -2677,6 +3428,7 @@ function injectViewCounts() {
       continue;
     }
 
+    hasInjectedHomeUi = true;
     if (existing) {
       updateViewsSlot(existing, tweetId, count, themeClass);
       if (existing.previousElementSibling !== likeSlot) {
@@ -2705,7 +3457,7 @@ window.addEventListener("message", (event) => {
         changed = true;
       }
     }
-    if (changed) {
+    if (changed && shouldInjectHomeTimeline()) {
       scheduleTimelineScan();
     }
   } else if (type === "XSWEEP_RELATIONS_DATA") {
@@ -2717,17 +3469,17 @@ window.addEventListener("message", (event) => {
         changed = true;
       }
     }
-    if (changed) {
+    if (changed && shouldInjectHomeTimeline()) {
       scheduleTimelineScan();
     }
   }
 });
 
-let timelineScanRaf = 0;
 function scheduleTimelineScan() {
-  if (timelineScanRaf) return;
+  if (extensionInvalidated || timelineScanRaf) return;
   timelineScanRaf = requestAnimationFrame(() => {
     timelineScanRaf = 0;
+    if (!isExtensionValid()) return;
     try {
       injectBlockButtons();
     } catch {
@@ -2741,9 +3493,51 @@ function scheduleTimelineScan() {
   });
 }
 
-const timelineObserver = new MutationObserver(() => scheduleTimelineScan());
-const themeObserver = new MutationObserver(() => syncThemeClasses());
+function isOwnInjectedNode(node) {
+  if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+  if (node.id && (node.id.startsWith("xcleaner-") || node.id.startsWith("xsw-"))) return true;
+  if (typeof node.className === "string" && /(?:^|\s)xsw-/.test(node.className)) return true;
+  return false;
+}
+
+const timelineObserver = new MutationObserver((mutations) => {
+  if (extensionInvalidated) return;
+  let hasExternalChange = false;
+  for (let i = 0; i < mutations.length; i += 1) {
+    const m = mutations[i];
+    if (m.type !== "childList") {
+      hasExternalChange = true;
+      break;
+    }
+    let onlyOwn = true;
+    for (let j = 0; j < m.addedNodes.length; j += 1) {
+      if (!isOwnInjectedNode(m.addedNodes[j])) {
+        onlyOwn = false;
+        break;
+      }
+    }
+    if (onlyOwn) {
+      for (let j = 0; j < m.removedNodes.length; j += 1) {
+        if (!isOwnInjectedNode(m.removedNodes[j])) {
+          onlyOwn = false;
+          break;
+        }
+      }
+    }
+    if (!onlyOwn) {
+      hasExternalChange = true;
+      break;
+    }
+  }
+  if (hasExternalChange) {
+    scheduleTimelineScan();
+  }
+});
+const themeObserver = new MutationObserver(() => {
+  if (!extensionInvalidated) syncThemeClasses();
+});
 function startTimelineObserver() {
+  if (!isExtensionValid()) return;
   if (document.documentElement) {
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "style", "class"] });
   }
@@ -2752,10 +3546,11 @@ function startTimelineObserver() {
     scheduleTimelineScan();
   } else {
     document.addEventListener("DOMContentLoaded", () => {
+      if (!isExtensionValid()) return;
       timelineObserver.observe(document.body, { childList: true, subtree: true });
       requestViewsSnapshot();
       scheduleTimelineScan();
-    });
+    }, { once: true });
   }
 }
 startTimelineObserver();
@@ -2763,13 +3558,26 @@ requestViewsSnapshot();
 
 // ─── Init ────────────────────────────────────────────
 
-chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== "local" || !changes?.[UI_SETTINGS_KEY]) return;
-  const prev = { ...uiSettings };
-  uiSettings = normalizeUiSettings(changes[UI_SETTINGS_KEY].newValue);
-  applyUiSettingsLive(prev);
-  if (ui.root) {
-    renderPanel().catch(() => { });
+try {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (!isExtensionValid() || areaName !== "local" || !changes?.[UI_SETTINGS_KEY]) return;
+    const prev = { ...uiSettings };
+    uiSettings = normalizeUiSettings(changes[UI_SETTINGS_KEY].newValue);
+    applyUiSettingsLive(prev);
+    if (ui.root) {
+      renderPanel().catch(() => { });
+    }
+  });
+} catch (err) {
+  if (isContextInvalidatedError(err)) handleExtensionInvalidated();
+}
+
+window.addEventListener("popstate", () => {
+  refreshContext().catch(() => {});
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    refreshContext().catch(() => {});
   }
 });
 
@@ -2783,5 +3591,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 })();
 loadMyHandle().catch(() => { });
 requestAuthHeaders().catch(() => false);
-refreshContext();
-setInterval(refreshContext, 800);
+refreshContext().catch(() => {});
+refreshIntervalId = setInterval(() => {
+  refreshContext().catch(() => {});
+}, 1200);
