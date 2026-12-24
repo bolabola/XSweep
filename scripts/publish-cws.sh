@@ -113,11 +113,25 @@ PY
   python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])' <<< "${token_json}"
 }
 
+curl_api() {
+  local tmp_out http_code
+  tmp_out="$(mktemp)"
+  http_code="$(curl -sSL -o "${tmp_out}" -w "%{http_code}" "$@")"
+  local body
+  body="$(cat "${tmp_out}")"
+  rm -f "${tmp_out}"
+  if [[ ! "${http_code}" =~ ^2[0-9][0-9]$ ]]; then
+    echo "HTTP ${http_code} error response: ${body}" >&2
+    return 1
+  fi
+  printf '%s' "${body}"
+}
+
 echo "Requesting access token via Service Account..."
 ACCESS_TOKEN="$(get_service_account_token "${CWS_SERVICE_ACCOUNT_JSON}")"
 
 echo "Uploading package via Chrome Web Store API v2 (publisher: ${CWS_PUBLISHER_ID}, item: ${CWS_EXTENSION_ID})..."
-UPLOAD_JSON="$(curl -fsSL -X POST \
+UPLOAD_JSON="$(curl_api -X POST \
   -H "Authorization: Bearer ${ACCESS_TOKEN}" \
   -H "Content-Type: application/zip" \
   --data-binary @"${ZIP_PATH}" \
@@ -142,7 +156,7 @@ if [[ "${UPLOAD_STATE}" == "IN_PROGRESS" ]]; then
 
   for ((i = 1; i <= MAX_POLLS; i++)); do
     sleep "${POLL_SLEEP}"
-    STATUS_JSON="$(curl -fsSL -X GET \
+    STATUS_JSON="$(curl_api -X GET \
       -H "Authorization: Bearer ${ACCESS_TOKEN}" \
       "${STATUS_URL}")"
     ASYNC_STATE="$(python3 -c '
@@ -170,10 +184,10 @@ print(state)
 fi
 
 echo "Publishing item via Chrome Web Store API v2..."
-PUBLISH_JSON="$(curl -fsSL -X POST \
+PUBLISH_JSON="$(curl_api -X POST \
   -H "Authorization: Bearer ${ACCESS_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d '{}' \
+  -d '{"publishType":"DEFAULT_PUBLISH"}' \
   "https://chromewebstore.googleapis.com/v2/publishers/${CWS_PUBLISHER_ID}/items/${CWS_EXTENSION_ID}:publish")"
 
 echo "Publish response: ${PUBLISH_JSON}"
