@@ -28,19 +28,10 @@ jobs:
           name: xsweep-extension
           path: dist/xsweep.zip
 
-      - name: Upload and publish to Chrome Web Store (v2 Service Account)
+      - name: Upload and publish to Chrome Web Store
         if: ${{ secrets.CWS_PUBLISHER_ID != '' && secrets.CWS_EXTENSION_ID != '' && secrets.CWS_SERVICE_ACCOUNT_JSON != '' }}
         env:
           CWS_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
           CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
           CWS_SERVICE_ACCOUNT_JSON: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON }}
-        run: ./scripts/publish-cws.sh
-
-      - name: Upload and publish to Chrome Web Store (v1.1 OAuth2 fallback)
-        if: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON == '' && secrets.CWS_EXTENSION_ID != '' && secrets.CWS_CLIENT_ID != '' && secrets.CWS_CLIENT_SECRET != '' && secrets.CWS_REFRESH_TOKEN != '' }}
-        env:
-          CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
-          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
-          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
-          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
         run: ./scripts/publish-cws.sh

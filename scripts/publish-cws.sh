@@ -17,7 +17,9 @@ if [[ "${PACKAGE_ONLY}" == "--package-only" ]]; then
   exit 0
 fi
 
+: "${CWS_PUBLISHER_ID:?Missing CWS_PUBLISHER_ID}"
 : "${CWS_EXTENSION_ID:?Missing CWS_EXTENSION_ID}"
+: "${CWS_SERVICE_ACCOUNT_JSON:?Missing CWS_SERVICE_ACCOUNT_JSON}"
 
 get_service_account_token() {
   local sa_json="${1}"
@@ -63,20 +65,18 @@ PY
   python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])' <<< "${token_json}"
 }
 
-if [[ -n "${CWS_SERVICE_ACCOUNT_JSON:-}" ]]; then
-  : "${CWS_PUBLISHER_ID:?Missing CWS_PUBLISHER_ID (required for Chrome Web Store API v2)}"
-  echo "Requesting access token via Service Account..."
-  ACCESS_TOKEN="$(get_service_account_token "${CWS_SERVICE_ACCOUNT_JSON}")"
+echo "Requesting access token via Service Account..."
+ACCESS_TOKEN="$(get_service_account_token "${CWS_SERVICE_ACCOUNT_JSON}")"
 
-  echo "Uploading package via Chrome Web Store API v2 (publisher: ${CWS_PUBLISHER_ID}, item: ${CWS_EXTENSION_ID})..."
-  UPLOAD_JSON="$(curl -fsSL -X POST \
-    -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-    -H "Content-Type: application/zip" \
-    --data-binary @"${ZIP_PATH}" \
-    "https://chromewebstore.googleapis.com/upload/v2/publishers/${CWS_PUBLISHER_ID}/items/${CWS_EXTENSION_ID}:upload")"
+echo "Uploading package via Chrome Web Store API v2 (publisher: ${CWS_PUBLISHER_ID}, item: ${CWS_EXTENSION_ID})..."
+UPLOAD_JSON="$(curl -fsSL -X POST \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  -H "Content-Type: application/zip" \
+  --data-binary @"${ZIP_PATH}" \
+  "https://chromewebstore.googleapis.com/upload/v2/publishers/${CWS_PUBLISHER_ID}/items/${CWS_EXTENSION_ID}:upload")"
 
-  echo "Upload response: ${UPLOAD_JSON}"
-  python3 -c '
+echo "Upload response: ${UPLOAD_JSON}"
+python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 state = data.get("uploadState")
@@ -84,59 +84,12 @@ if state not in ("SUCCEEDED", "IN_PROGRESS", "SUCCESS"):
     sys.exit(f"Upload failed: {data}")
 ' <<< "${UPLOAD_JSON}"
 
-  echo "Publishing item via Chrome Web Store API v2..."
-  PUBLISH_JSON="$(curl -fsSL -X POST \
-    -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-    -H "Content-Type: application/json" \
-    -d '{}' \
-    "https://chromewebstore.googleapis.com/v2/publishers/${CWS_PUBLISHER_ID}/items/${CWS_EXTENSION_ID}:publish")"
+echo "Publishing item via Chrome Web Store API v2..."
+PUBLISH_JSON="$(curl -fsSL -X POST \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{}' \
+  "https://chromewebstore.googleapis.com/v2/publishers/${CWS_PUBLISHER_ID}/items/${CWS_EXTENSION_ID}:publish")"
 
-  echo "Publish response: ${PUBLISH_JSON}"
-  echo "Successfully uploaded and submitted XSweep to Chrome Web Store (v2)."
-else
-  : "${CWS_CLIENT_ID:?Missing CWS_CLIENT_ID}"
-  : "${CWS_CLIENT_SECRET:?Missing CWS_CLIENT_SECRET}"
-  : "${CWS_REFRESH_TOKEN:?Missing CWS_REFRESH_TOKEN}"
-
-  echo "Requesting OAuth2 access token..."
-  TOKEN_JSON="$(curl -fsSL -X POST "https://oauth2.googleapis.com/token" \
-    -d "client_id=${CWS_CLIENT_ID}" \
-    -d "client_secret=${CWS_CLIENT_SECRET}" \
-    -d "refresh_token=${CWS_REFRESH_TOKEN}" \
-    -d "grant_type=refresh_token")"
-
-  ACCESS_TOKEN="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])' <<< "${TOKEN_JSON}")"
-
-  echo "Uploading package via Chrome Web Store API v1.1 (item: ${CWS_EXTENSION_ID})..."
-  UPLOAD_JSON="$(curl -fsSL -X PUT \
-    -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-    -H "x-goog-api-version: 2" \
-    -T "${ZIP_PATH}" \
-    "https://www.googleapis.com/upload/chromewebstore/v1.1/items/${CWS_EXTENSION_ID}")"
-
-  echo "Upload response: ${UPLOAD_JSON}"
-  python3 -c '
-import json, sys
-data = json.load(sys.stdin)
-if data.get("uploadState") != "SUCCESS":
-    sys.exit(f"Upload failed: {data}")
-' <<< "${UPLOAD_JSON}"
-
-  echo "Publishing item via Chrome Web Store API v1.1..."
-  PUBLISH_JSON="$(curl -fsSL -X POST \
-    -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-    -H "x-goog-api-version: 2" \
-    -H "Content-Length: 0" \
-    "https://www.googleapis.com/chromewebstore/v1.1/items/${CWS_EXTENSION_ID}/publish")"
-
-  echo "Publish response: ${PUBLISH_JSON}"
-  python3 -c '
-import json, sys
-data = json.load(sys.stdin)
-status = data.get("status", [])
-if not any(s in ("OK", "PUBLISHED_WITH_FRICTION_WARNING") for s in status):
-    sys.exit(f"Publish failed: {data}")
-' <<< "${PUBLISH_JSON}"
-
-  echo "Successfully uploaded and published XSweep to Chrome Web Store (v1.1)."
-fi
+echo "Publish response: ${PUBLISH_JSON}"
+echo "Successfully uploaded and submitted XSweep to Chrome Web Store (v2)."
