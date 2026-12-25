@@ -30,6 +30,7 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = ROOT_DIR / "manifest.json"
 VERSION_PATTERN = re.compile(r'("version"\s*:\s*")([^"]+)(")')
+EXPECTED_CWS_EXTENSION_ID = "eoepleehlnfjicgkhgipfpbkjdaenpio"
 
 
 def parse_version(version: str) -> tuple[int, int, int, int]:
@@ -220,6 +221,15 @@ def main() -> int:
     client_id = os.environ.get("CWS_CLIENT_ID", "").strip()
     client_secret = os.environ.get("CWS_CLIENT_SECRET", "").strip()
     refresh_token = os.environ.get("CWS_REFRESH_TOKEN", "").strip()
+
+    if ext_id and ext_id != EXPECTED_CWS_EXTENSION_ID:
+        print(
+            f"Refusing to query Chrome Web Store: CWS_EXTENSION_ID does not match "
+            f"XSweep's expected ID ({EXPECTED_CWS_EXTENSION_ID}). "
+            f"Please check this repository's CWS_EXTENSION_ID secret.",
+            file=sys.stderr,
+        )
+        return 1
 
     has_v2 = all([publisher_id, ext_id, sa_json])
     has_v1 = all([ext_id, client_id, client_secret, refresh_token])

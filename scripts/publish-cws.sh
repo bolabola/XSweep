@@ -65,6 +65,13 @@ fi
 : "${CWS_EXTENSION_ID:?Missing CWS_EXTENSION_ID}"
 : "${CWS_SERVICE_ACCOUNT_JSON:?Missing CWS_SERVICE_ACCOUNT_JSON}"
 
+EXPECTED_CWS_EXTENSION_ID="eoepleehlnfjicgkhgipfpbkjdaenpio"
+if [[ "${CWS_EXTENSION_ID}" != "${EXPECTED_CWS_EXTENSION_ID}" ]]; then
+  echo "Refusing to publish: CWS_EXTENSION_ID does not match XSweep's Chrome Web Store ID (${EXPECTED_CWS_EXTENSION_ID})." >&2
+  echo "Please check this repository's CWS_EXTENSION_ID secret to prevent overwriting another extension." >&2
+  exit 1
+fi
+
 get_service_account_token() {
   local sa_json="${1}"
   local jwt
